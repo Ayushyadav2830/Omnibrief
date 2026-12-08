@@ -1,22 +1,15 @@
 'use client';
 
-import { useState, useEffect, FormEvent } from 'react';
+import { useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 
 export default function LoginPage() {
     const router = useRouter();
-    const [mounted, setMounted] = useState(false);
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
-
-    useEffect(() => {
-        setMounted(true);
-    }, []);
-
-    if (!mounted) return null;
 
     const handleSubmit = async (e: FormEvent) => {
         e.preventDefault();
@@ -46,7 +39,7 @@ export default function LoginPage() {
     };
 
     return (
-        <div suppressHydrationWarning className="auth-wrapper">
+        <main suppressHydrationWarning className="auth-wrapper">
             <div suppressHydrationWarning className="glass-card auth-card animate-fade-in">
                 {/* Header */}
                 <div suppressHydrationWarning style={{ textAlign: 'center', marginBottom: '1.5rem' }}>
@@ -55,13 +48,14 @@ export default function LoginPage() {
                 </div>
 
                 {/* Error */}
-                {error && <div className="auth-error">{error}</div>}
+                {error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}
 
                 {/* Form */}
                 <form onSubmit={handleSubmit}>
                     <div className="auth-field">
-                        <label className="auth-label">Email Address</label>
+                        <label htmlFor="login-email" className="auth-label">Email Address</label>
                         <input
+                            id="login-email"
                             type="email"
                             className="input"
                             placeholder="you@example.com"
@@ -73,8 +67,9 @@ export default function LoginPage() {
                     </div>
 
                     <div className="auth-field">
-                        <label className="auth-label">Password</label>
+                        <label htmlFor="login-password" className="auth-label">Password</label>
                         <input
+                            id="login-password"
                             type="password"
                             className="input"
                             placeholder="••••••••"
@@ -125,6 +120,6 @@ export default function LoginPage() {
                     </Link>
                 </div>
             </div>
-        </div>
+        </main>
     );
 }
