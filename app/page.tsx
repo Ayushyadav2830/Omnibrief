@@ -59,7 +59,7 @@ export default function HomePage() {
                                 <div className="feature-icon" style={{ background: f.gradient }}>
                                     {f.icon}
                                 </div>
-                                <h3 className="feature-title">{f.title}</h3>
+                                <h2 className="feature-title">{f.title}</h2>
                                 <p className="feature-desc">{f.desc}</p>
                             </Link>
                         ))}

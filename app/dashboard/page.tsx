@@ -474,7 +474,7 @@ export default function DashboardPage() {
                                         padding: '0.75rem 2rem',
                                         borderRadius: 'var(--radius-lg)',
                                         border: 'none',
-                                        background: uploadMode === 'file' ? 'var(--primary)' : 'transparent',
+                                        background: uploadMode === 'file' ? '#4f46e5' : 'transparent',
                                         color: uploadMode === 'file' ? 'white' : 'var(--text-secondary)',
                                         fontWeight: 600,
                                         cursor: 'pointer',
@@ -489,7 +489,7 @@ export default function DashboardPage() {
                                         padding: '0.75rem 2rem',
                                         borderRadius: 'var(--radius-lg)',
                                         border: 'none',
-                                        background: uploadMode === 'link' ? 'var(--primary)' : 'transparent',
+                                        background: uploadMode === 'link' ? '#4f46e5' : 'transparent',
                                         color: uploadMode === 'link' ? 'white' : 'var(--text-secondary)',
                                         fontWeight: 600,
                                         cursor: 'pointer',
@@ -521,9 +521,6 @@ export default function DashboardPage() {
 
                             {uploadMode === 'file' ? (
                                 <div
-                                    role="button"
-                                    tabIndex={0}
-                                    aria-label="Upload file dropzone"
                                     style={{
                                         border: '2px dashed var(--glass-border)',
                                         borderRadius: 'var(--radius-xl)',
@@ -536,12 +533,6 @@ export default function DashboardPage() {
                                         position: 'relative'
                                     }}
                                     onClick={() => fileInputRef.current?.click()}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === ' ') {
-                                            e.preventDefault();
-                                            fileInputRef.current?.click();
-                                        }
-                                    }}
                                     onDragOver={(e) => {
                                         e.preventDefault();
                                         e.currentTarget.style.borderColor = 'var(--primary)';
@@ -934,39 +925,37 @@ export default function DashboardPage() {
                                     <div
                                         key={summary.id}
                                         className="glass-card"
-                                        role="button"
-                                        tabIndex={0}
-                                        onClick={() => {
-                                            setCurrentSummary(summary);
-                                            setActiveTab('upload');
-                                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                                        }}
-                                        onKeyDown={(e) => {
-                                            if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
-                                                e.preventDefault();
-                                                setCurrentSummary(summary);
-                                                setActiveTab('upload');
-                                                window.scrollTo({ top: 0, behavior: 'smooth' });
-                                            }
-                                        }}
                                         style={{
                                             display: 'flex',
                                             flexDirection: 'column',
                                             height: '100%',
                                             position: 'relative',
                                             overflow: 'hidden',
-                                            cursor: 'pointer',
                                             transition: 'all 0.2s ease',
                                         }}
                                     >
-                                        <div style={{
-                                            padding: '1.5rem',
-                                            borderBottom: '1px solid var(--glass-border)',
-                                            display: 'flex',
-                                            justifyContent: 'space-between',
-                                            alignItems: 'start'
-                                        }}>
-                                            <div style={{ overflow: 'hidden' }}>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setCurrentSummary(summary);
+                                                setActiveTab('upload');
+                                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                                            }}
+                                            style={{
+                                                background: 'none',
+                                                border: 'none',
+                                                color: 'inherit',
+                                                textAlign: 'left',
+                                                cursor: 'pointer',
+                                                padding: '1.5rem',
+                                                borderBottom: '1px solid var(--glass-border)',
+                                                display: 'flex',
+                                                justifyContent: 'space-between',
+                                                alignItems: 'start',
+                                                width: '100%',
+                                            }}
+                                        >
+                                            <div style={{ overflow: 'hidden', width: '100%' }}>
                                                 <div style={{
                                                     fontSize: '0.75rem',
                                                     fontWeight: 700,
@@ -987,7 +976,7 @@ export default function DashboardPage() {
                                                     {summary.fileName}
                                                 </h3>
                                             </div>
-                                        </div>
+                                        </button>
 
                                         <div style={{ padding: '1.5rem', flex: 1 }}>
                                             <p style={{
