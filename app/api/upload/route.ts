@@ -8,7 +8,35 @@ import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 
+export const runtime = 'nodejs';
+
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_MIME_TYPES = new Set([
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+const ALLOWED_MIME_PREFIXES = ['text/', 'audio/', 'video/', 'image/'];
+const ALLOWED_EXTENSIONS = new Set([
+    'pdf', 'docx', 'txt', 'mp3', 'wav', 'm4a',
+    'mp4', 'mov', 'avi', 'png', 'jpg', 'jpeg', 'webp', 'heic',
+]);
+
+function isAllowedUploadFile(file: File): boolean {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const hasAllowedExt = ALLOWED_EXTENSIONS.has(ext);
+    const mime = (file.type || '').toLowerCase();
+    const hasAllowedMime =
+        ALLOWED_MIME_TYPES.has(mime) ||
+        ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+
+    if (mime && !hasAllowedMime) {
+        return false;
+    }
+    return hasAllowedExt || hasAllowedMime;
+}
+
 export async function POST(request: NextRequest) {
+    const requestId = randomUUID();
     const ip = getClientIp(request);
     const rateLimit = checkRateLimit(`upload:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
@@ -32,7 +60,27 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: false, error: 'No file uploaded' }, { status: 400 });
         }
 
+        if (file.size > MAX_FILE_BYTES) {
+            return NextResponse.json(
+                { success: false, error: 'File is too large. Maximum size is 4MB.' },
+                { status: 413 }
+            );
+        }
+
+        if (!isAllowedUploadFile(file)) {
+            return NextResponse.json(
+                { success: false, error: 'Unsupported file type.' },
+                { status: 400 }
+            );
+        }
+
         const bytes = await file.arrayBuffer();
+        if (bytes.byteLength > MAX_FILE_BYTES) {
+            return NextResponse.json(
+                { success: false, error: 'File is too large. Maximum size is 4MB.' },
+                { status: 413 }
+            );
+        }
         const buffer = Buffer.from(bytes);
 
         // Create uploads directory (using tmpdir on serverless / Vercel)
@@ -83,9 +131,9 @@ export async function POST(request: NextRequest) {
         // Cleanup if error occurred before inner try/catch
         if (filePath) await unlink(filePath).catch(() => { });
 
-        console.error('Upload error:', error);
+        console.error(`[upload][${requestId}] Error:`, error);
         return NextResponse.json(
-            { success: false, error: error.message || 'Failed to process file' },
+            { success: false, error: 'Failed to process file. Please try again.' },
             { status: 500 }
         );
     }
