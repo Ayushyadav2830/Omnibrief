@@ -18,7 +18,7 @@
   --bg-tertiary: #1e293b;
   --text-primary: #f8fafc;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #94a3b8;
 
   /* Glass Effect */
   --glass-bg: rgba(15, 23, 42, 0.6);
@@ -505,4 +505,28 @@ body::before {
   .cta-row { flex-direction: column; align-items: stretch; }
   .cta-btn { width: 100%; justify-content: center; }
   .stats-row { gap: 1.5rem; }
+}
+
+/* ═══════════════════════════════════════════
+   ACCESSIBILITY: FOCUS & REDUCED MOTION
+═══════════════════════════════════════════ */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

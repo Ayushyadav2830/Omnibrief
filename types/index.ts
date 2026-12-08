@@ -35,6 +35,14 @@ export interface AuthResponse {
 
 export type FileType = 'document' | 'audio' | 'video';
 
+export interface LoginAttempt {
+    id: string;
+    ip: string;
+    email: string;
+    success: boolean;
+    createdAt: string;
+}
+
 export interface ProcessingStatus {
     status: 'processing' | 'completed' | 'failed';
     progress: number;

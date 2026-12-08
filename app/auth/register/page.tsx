@@ -67,7 +67,7 @@ export default function RegisterPage() {
                 </div>
 
                 {/* Error */}
-                {error && <div className="auth-error">{error}</div>}
+                {error && <div className="auth-error" role="alert" aria-live="polite">{error}</div>}
 
                 {/* Form */}
                 <form onSubmit={handleSubmit}>

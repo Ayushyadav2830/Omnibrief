@@ -1,23 +1,145 @@
 
 import { NextRequest, NextResponse } from 'next/server';
-import { writeFile, mkdir, unlink, stat } from 'fs/promises';
-import { join } from 'path';
+import { mkdir, unlink, stat } from 'fs/promises';
+import path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { exec } from 'child_process';
 import { promisify } from 'util';
-import ytdl from '@distube/ytdl-core'; // Keeping validURL check or simple regex
+import dns from 'dns/promises';
+import net from 'net';
+import ytdl from '@distube/ytdl-core';
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 
+export const runtime = 'nodejs';
+
 const execAsync = promisify(exec);
 export const maxDuration = 300; // 5 minutes timeout for processing
 
+const MAX_REDIRECTS = 3;
+const FETCH_TIMEOUT_MS = 20_000;
+const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or video URL.";
+
+const PRIVATE_IP_BLOCKLIST = new net.BlockList();
+PRIVATE_IP_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addAddress('::1', 'ipv6');
+PRIVATE_IP_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
+
+function isBlockedIp(address: string): boolean {
+    const cleaned = address.toLowerCase();
+    if (cleaned.startsWith('::ffff:')) {
+        const ipv4Part = cleaned.slice(7);
+        if (net.isIPv4(ipv4Part) && PRIVATE_IP_BLOCKLIST.check(ipv4Part, 'ipv4')) {
+            return true;
+        }
+    }
+    const family = net.isIP(cleaned);
+    if (family === 4) {
+        return PRIVATE_IP_BLOCKLIST.check(cleaned, 'ipv4');
+    }
+    if (family === 6) {
+        return PRIVATE_IP_BLOCKLIST.check(cleaned, 'ipv6');
+    }
+    return true;
+}
+
+async function assertPublicHttpUrl(raw: string): Promise<URL> {
+    let parsed: URL;
+    try {
+        parsed = new URL(raw);
+    } catch {
+        throw new Error('Invalid URL format');
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Disallowed protocol: ${parsed.protocol}`);
+    }
+
+    if (parsed.username || parsed.password) {
+        throw new Error('Credentials in URL are not allowed');
+    }
+
+    if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+        throw new Error(`Disallowed port: ${parsed.port}`);
+    }
+
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (
+        !hostname ||
+        hostname === 'localhost' ||
+        hostname.endsWith('.local') ||
+        hostname.endsWith('.internal')
+    ) {
+        throw new Error(`Disallowed hostname: ${hostname}`);
+    }
+
+    const bareHost = hostname.startsWith('[') && hostname.endsWith(']')
+        ? hostname.slice(1, -1)
+        : hostname;
+
+    if (net.isIP(bareHost)) {
+        if (isBlockedIp(bareHost)) {
+            throw new Error(`Blocked IP literal: ${bareHost}`);
+        }
+        return parsed;
+    }
+
+    const records = await dns.lookup(bareHost, { all: true });
+    if (!records || records.length === 0) {
+        throw new Error(`DNS lookup returned no addresses for ${bareHost}`);
+    }
+    for (const record of records) {
+        if (isBlockedIp(record.address)) {
+            throw new Error(`DNS resolved to private/reserved IP: ${record.address}`);
+        }
+    }
+
+    return parsed;
+}
+
+async function fetchWithValidatedRedirects(initialUrl: string): Promise<{ response: Response; finalUrl: string }> {
+    let currentUrl = initialUrl;
+
+    for (let i = 0; i <= MAX_REDIRECTS; i++) {
+        await assertPublicHttpUrl(currentUrl);
+        const response = await fetch(currentUrl, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location');
+            await response.body?.cancel().catch(() => {});
+            if (!location) {
+                throw new Error(`Redirect (${response.status}) missing Location header`);
+            }
+            if (i === MAX_REDIRECTS) {
+                throw new Error('Too many redirects');
+            }
+            currentUrl = new URL(location, currentUrl).toString();
+            continue;
+        }
+
+        return { response, finalUrl: currentUrl };
+    }
+
+    throw new Error('Too many redirects');
+}
+
 export async function POST(request: NextRequest) {
+    const requestId = randomUUID();
     const ip = getClientIp(request);
     const rateLimit = checkRateLimit(`process-url:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
@@ -35,14 +157,17 @@ export async function POST(request: NextRequest) {
         }
 
         const { url } = await request.json();
-        if (!url) {
-            return NextResponse.json({ success: false, error: 'No URL provided' }, { status: 400 });
+        if (!url || typeof url !== 'string') {
+            return NextResponse.json({ success: false, error: GENERIC_URL_ERROR }, { status: 400 });
         }
+
+        const trimmedUrl = url.trim();
+        await assertPublicHttpUrl(trimmedUrl);
 
         // Create uploads directory (using tmpdir on serverless / Vercel)
         const uploadsDir = process.env.VERCEL || process.env.NODE_ENV === 'production'
-            ? join(tmpdir(), 'uploads')
-            : join(process.cwd(), 'uploads');
+            ? path.join(tmpdir(), 'uploads')
+            : path.join(process.cwd(), 'uploads');
         await mkdir(uploadsDir, { recursive: true });
 
         const fileId = randomUUID();
@@ -50,11 +175,11 @@ export async function POST(request: NextRequest) {
         let originalName = 'downloaded_file';
 
         // Detect if YouTube (Flexible regex used for fallback/robustness)
-        const isYouTube = /^(https?:\/\/)?(www\.|m\.)?(youtube\.com|youtu\.be)\/.+$/.test(url);
+        const isYouTube = /^(https?:\/\/)?(www\.|m\.)?(youtube\.com|youtu\.be)\/.+$/.test(trimmedUrl);
 
         if (isYouTube) {
-            console.log(`[URL] Processing YouTube URL: ${url}`);
-            const outputBase = join(uploadsDir, fileId);
+            console.log(`[URL] Processing YouTube URL: ${trimmedUrl}`);
+            const outputBase = path.join(uploadsDir, fileId);
             let downloaded = false;
 
             // 1. Try system yt-dlp first
@@ -96,7 +221,7 @@ export async function POST(request: NextRequest) {
                     const info = await ytdl.getInfo(url, agent ? { agent } : undefined);
                     const title = info.videoDetails?.title ? info.videoDetails.title.replace(/[^\w\s]/gi, '') : fileId;
                     originalName = `${title}.mp4`;
-                    tempFilePath = join(uploadsDir, `${fileId}.mp4`);
+                    tempFilePath = path.join(uploadsDir, `${fileId}.mp4`);
 
                     const audioStream = ytdl(url, {
                         filter: 'audioonly',
@@ -118,29 +243,66 @@ export async function POST(request: NextRequest) {
             }
 
         } else {
-            console.log(`[URL] Processing Generic URL: ${url}`);
+            console.log(`[URL] Processing Generic URL: ${trimmedUrl}`);
 
-            // Generic File Download
-            const response = await fetch(url);
+            const { response, finalUrl } = await fetchWithValidatedRedirects(trimmedUrl);
             if (!response.ok) {
-                throw new Error(`Failed to fetch URL: ${response.statusText}`);
+                throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
+            }
+
+            const contentLengthHeader = response.headers.get('content-length');
+            if (contentLengthHeader) {
+                const contentLength = Number(contentLengthHeader);
+                if (!Number.isNaN(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+                    await response.body?.cancel().catch(() => {});
+                    throw new Error(`Content-Length exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+                }
             }
 
             const contentType = response.headers.get('content-type');
             if (contentType) mimeType = contentType;
 
-            // Try to deduce extension/name
-            const urlPath = new URL(url).pathname;
-            const ext = urlPath.split('.').pop() || 'bin';
-            originalName = urlPath.split('/').pop() || `download_${fileId}.${ext}`;
+            const rawExt = path.extname(new URL(finalUrl).pathname).slice(0, 10);
+            const ext = /^[.a-zA-Z0-9_-]+$/.test(rawExt) ? rawExt : '';
+            tempFilePath = path.join(uploadsDir, `${randomUUID()}${ext}`);
+            if (!tempFilePath.startsWith(uploadsDir + path.sep)) {
+                throw new Error('Bad path');
+            }
 
-            tempFilePath = join(uploadsDir, `${fileId}_${originalName}`);
+            const urlBase = path.basename(new URL(finalUrl).pathname);
+            originalName = urlBase || `download_${fileId}${ext || '.html'}`;
 
             if (!response.body) throw new Error('Empty response body');
 
+            const reader = response.body.getReader();
             const fileStream = createWriteStream(tempFilePath);
-            // @ts-ignore
-            await pipeline(response.body, fileStream);
+            let totalBytes = 0;
+
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) {
+                        totalBytes += value.byteLength;
+                        if (totalBytes > MAX_DOWNLOAD_BYTES) {
+                            await reader.cancel().catch(() => {});
+                            throw new Error('Downloaded file exceeded 25MB limit');
+                        }
+                        if (!fileStream.write(value)) {
+                            await new Promise<void>((resolve, reject) => {
+                                fileStream.once('drain', resolve);
+                                fileStream.once('error', reject);
+                            });
+                        }
+                    }
+                }
+                await new Promise<void>((resolve, reject) => {
+                    fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+                });
+            } catch (streamErr) {
+                fileStream.destroy();
+                throw streamErr;
+            }
         }
 
         // Get file verification
@@ -188,10 +350,17 @@ export async function POST(request: NextRequest) {
         }
 
     } catch (error: any) {
-        console.error('URL Processing error:', error);
+        console.error(`[process-url][${requestId}] Error:`, error);
+        const msg = String(error?.message || '');
+        if (msg.includes('25MB limit') || msg.includes('Content-Length exceeds')) {
+            return NextResponse.json(
+                { success: false, error: 'The linked file is too large to process.' },
+                { status: 413 }
+            );
+        }
         return NextResponse.json(
-            { success: false, error: error.message || 'Failed to process URL' },
-            { status: 500 }
+            { success: false, error: GENERIC_URL_ERROR },
+            { status: 400 }
         );
     } finally {
         if (tempFilePath) await unlink(tempFilePath).catch(() => { });

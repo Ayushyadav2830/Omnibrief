@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getAuthUser } from '@/lib/auth';
+import { getAuthUser, withPrivateNoStore } from '@/lib/auth';
 import { findUserById } from '@/lib/database';
 
 export async function GET() {
@@ -9,7 +9,7 @@ export async function GET() {
         if (!payload) {
             const res = NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
             res.cookies.delete('token');
-            return res;
+            return withPrivateNoStore(res);
         }
 
         const user = await findUserById(payload.userId);
@@ -17,10 +17,10 @@ export async function GET() {
         if (!user) {
             const res = NextResponse.json({ success: false, error: 'User not found' }, { status: 404 });
             res.cookies.delete('token');
-            return res;
+            return withPrivateNoStore(res);
         }
 
-        return NextResponse.json({
+        return withPrivateNoStore(NextResponse.json({
             success: true,
             user: {
                 id: user.id,
@@ -28,8 +28,8 @@ export async function GET() {
                 email: user.email,
                 createdAt: user.createdAt,
             },
-        });
+        }));
     } catch (error) {
-        return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });
+        return withPrivateNoStore(NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 }));
     }
 }

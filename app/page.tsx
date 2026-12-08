@@ -1,17 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
 export default function HomePage() {
     const router = useRouter();
-    const [mounted, setMounted] = useState(false);
-
-    useEffect(() => {
-        setMounted(true);
-    }, []);
-
-    if (!mounted) return null;
 
     const features = [
         {
@@ -56,20 +49,19 @@ export default function HomePage() {
                     {/* Feature Cards — always 3 per row */}
                     <div className="feature-grid">
                         {features.map((f) => (
-                            <div 
-                                className="glass-card feature-card feature-card-interactive" 
+                            <Link
+                                href="/auth/login"
+                                className="glass-card feature-card feature-card-interactive"
                                 key={f.title}
-                                onClick={() => router.push('/auth/login')}
-                                role="button"
-                                tabIndex={0}
                                 title={`Sign In / Log In to use ${f.title}`}
+                                style={{ textDecoration: 'none', color: 'inherit' }}
                             >
                                 <div className="feature-icon" style={{ background: f.gradient }}>
                                     {f.icon}
                                 </div>
-                                <h3 className="feature-title">{f.title}</h3>
+                                <h2 className="feature-title">{f.title}</h2>
                                 <p className="feature-desc">{f.desc}</p>
-                            </div>
+                            </Link>
                         ))}
                     </div>
 
@@ -114,8 +106,8 @@ export default function HomePage() {
                 <div className="footer-inner">
                     <span>© 2026 OmniBrief Inc.</span>
                     <span>Powered by Gemini 1.5 Flash</span>
-                    <a href="#" className="footer-link">Privacy</a>
-                    <a href="#" className="footer-link">Terms</a>
+                    <Link href="/privacy" className="footer-link">Privacy</Link>
+                    <Link href="/terms" className="footer-link">Terms</Link>
                 </div>
             </footer>
         </div>

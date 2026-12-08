@@ -1,12 +1,43 @@
 'use client';
 
-import { useState, useEffect, useRef, ChangeEvent } from 'react';
+import { useState, useEffect, useRef, useCallback, ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Summary } from '@/types';
+
+const MAX_FILE_MB = 4;
+const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+const ALLOWED_EXTENSIONS = new Set([
+    '.pdf', '.docx', '.txt', '.mp3', '.wav', '.m4a',
+    '.mp4', '.mov', '.avi', '.png', '.jpg', '.jpeg', '.webp', '.heic',
+]);
+const ALLOWED_MIME_TYPES = new Set([
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+const ALLOWED_MIME_PREFIXES = ['text/', 'audio/', 'video/', 'image/'];
+
+function validateUploadFile(selected: File): string | null {
+    if (selected.size > MAX_FILE_BYTES) {
+        return `File is too large. Maximum size is ${MAX_FILE_MB}MB.`;
+    }
+    const dotIndex = selected.name.lastIndexOf('.');
+    const ext = dotIndex >= 0 ? selected.name.slice(dotIndex).toLowerCase() : '';
+    const mime = (selected.type || '').toLowerCase();
+    const hasAllowedExt = ALLOWED_EXTENSIONS.has(ext);
+    const hasAllowedMime =
+        ALLOWED_MIME_TYPES.has(mime) ||
+        ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+
+    if (!hasAllowedExt || (mime && !hasAllowedMime)) {
+        return 'Unsupported file type. Please select a PDF, DOCX, TXT, audio, video, or image file.';
+    }
+    return null;
+}
 
 export default function DashboardPage() {
     const router = useRouter();
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const xhrRef = useRef<XMLHttpRequest | null>(null);
 
     const [user, setUser] = useState<any>(null);
     const [file, setFile] = useState<File | null>(null);
@@ -16,31 +47,53 @@ export default function DashboardPage() {
     const [history, setHistory] = useState<Summary[]>([]);
     const [error, setError] = useState('');
     const [activeTab, setActiveTab] = useState<'upload' | 'history'>('upload');
+    const [loadingSession, setLoadingSession] = useState(true);
+    const [sessionError, setSessionError] = useState('');
 
-    const [mounted, setMounted] = useState(false);
+    const loadDashboard = useCallback(async () => {
+        setLoadingSession(true);
+        setSessionError('');
+        try {
+            const [meRes, historyRes] = await Promise.all([
+                fetch('/api/auth/me'),
+                fetch('/api/history'),
+            ]);
+
+            if (meRes.status === 401 || historyRes.status === 401) {
+                router.replace('/auth/login');
+                return;
+            }
+
+            if (!meRes.ok) {
+                setSessionError('Unable to load your session. Please try again.');
+                return;
+            }
+
+            const meData = await meRes.json();
+            if (!meData.success || !meData.user) {
+                router.replace('/auth/login');
+                return;
+            }
+
+            setUser(meData.user);
+
+            if (historyRes.ok) {
+                const historyData = await historyRes.json();
+                if (historyData.success) {
+                    setHistory(historyData.summaries);
+                }
+            }
+        } catch (err) {
+            console.error('Failed to load dashboard:', err);
+            setSessionError('Network error while loading dashboard. Please check your connection and retry.');
+        } finally {
+            setLoadingSession(false);
+        }
+    }, [router]);
 
     useEffect(() => {
-        setMounted(true);
-        const checkSession = async () => {
-            try {
-                const response = await fetch('/api/auth/me');
-                const data = await response.json();
-
-                if (data.success) {
-                    setUser(data.user);
-                    fetchHistory();
-                } else {
-                    document.cookie = 'token=; Max-Age=0; path=/;';
-                    window.location.href = '/';
-                }
-            } catch (err) {
-                document.cookie = 'token=; Max-Age=0; path=/;';
-                window.location.href = '/';
-            }
-        };
-
-        checkSession();
-    }, [router]);
+        loadDashboard();
+    }, [loadDashboard]);
 
     const fetchHistory = async () => {
         try {
@@ -56,7 +109,16 @@ export default function DashboardPage() {
 
     const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
         if (e.target.files && e.target.files[0]) {
-            setFile(e.target.files[0]);
+            const selected = e.target.files[0];
+            const validationError = validateUploadFile(selected);
+            if (validationError) {
+                setFile(null);
+                setError(validationError);
+                setCurrentSummary(null);
+                e.target.value = '';
+                return;
+            }
+            setFile(selected);
             setError('');
             setCurrentSummary(null);
         }
@@ -75,19 +137,12 @@ export default function DashboardPage() {
         setError('');
         setProgress(0);
 
-        // Fake progress for URL as we can't easily track server-side download progress yet
-        const progressInterval = setInterval(() => {
-            setProgress(prev => Math.min(prev + 5, 90));
-        }, 500);
-
         try {
             const response = await fetch('/api/process-url', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ url: urlInput })
             });
-
-            clearInterval(progressInterval);
 
             let data;
             try {
@@ -105,7 +160,6 @@ export default function DashboardPage() {
                 throw new Error(data.message || data.error || 'Failed to process URL');
             }
         } catch (err: any) {
-            clearInterval(progressInterval);
             setError(err.message || 'Network error');
             setProgress(0);
         } finally {
@@ -124,6 +178,12 @@ export default function DashboardPage() {
             return;
         }
 
+        const validationError = validateUploadFile(file);
+        if (validationError) {
+            setError(validationError);
+            return;
+        }
+
         setUploading(true);
         setError('');
         setProgress(0);
@@ -133,15 +193,16 @@ export default function DashboardPage() {
 
         try {
             const xhr = new XMLHttpRequest();
+            xhrRef.current = xhr;
+            xhr.timeout = 60000;
 
             // Promise wrapper for XHR
             const response = await new Promise<any>((resolve, reject) => {
-                xhr.upload.addEventListener('progress', (event) => {
-                    if (event.lengthComputable) {
-                        const percentComplete = Math.round((event.loaded / event.total) * 90); // 90% for upload
-                        setProgress(percentComplete);
+                xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) {
+                        setProgress(Math.round((e.loaded / e.total) * 90));
                     }
-                });
+                };
 
                 xhr.addEventListener('load', () => {
                     if (xhr.status >= 200 && xhr.status < 300) {
@@ -153,7 +214,7 @@ export default function DashboardPage() {
                         }
                     } else {
                         if (xhr.status === 413) {
-                            reject(new Error('File size exceeds Vercel limit (4.5MB). Please upload the Audio (.mp3) version of the video instead, which is much smaller and processes instantly!'));
+                            reject(new Error(`File is too large. Maximum size is ${MAX_FILE_MB}MB.`));
                             return;
                         }
                         try {
@@ -164,6 +225,14 @@ export default function DashboardPage() {
                         }
                     }
                 });
+
+                xhr.ontimeout = () => {
+                    reject(new Error('Upload timed out. Please try again.'));
+                };
+
+                xhr.onabort = () => {
+                    reject(new Error('Upload cancelled.'));
+                };
 
                 xhr.addEventListener('error', () => {
                     reject(new Error('Network error during upload'));
@@ -187,9 +256,14 @@ export default function DashboardPage() {
         } catch (err: any) {
             setError(err.message || 'Network error. Please try again.');
         } finally {
+            xhrRef.current = null;
             setUploading(false);
             setTimeout(() => setProgress(0), 1000);
         }
+    };
+
+    const handleCancelUpload = () => {
+        xhrRef.current?.abort();
     };
 
     const handleLogout = async () => {
@@ -229,32 +303,60 @@ export default function DashboardPage() {
         }
     };
 
-    if (!mounted || !user) {
+    if (sessionError) {
         return (
-            <div
-                suppressHydrationWarning
-                style={{
-                    minHeight: '100vh',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '1rem',
-                    color: 'var(--text-secondary)'
-                }}
-            >
-                <div
-                    suppressHydrationWarning
-                    style={{
-                        width: '40px',
-                        height: '40px',
-                        border: '3px solid rgba(255, 255, 255, 0.1)',
-                        borderTopColor: '#6366f1',
-                        borderRadius: '50%',
-                        animation: 'spin 1s linear infinite'
-                    }}
-                />
-                <p suppressHydrationWarning style={{ fontSize: '0.95rem' }}>Verifying session... Redirecting to login.</p>
+            <div style={{
+                minHeight: '100vh',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: '2rem',
+            }}>
+                <div className="glass-card" style={{
+                    maxWidth: '420px',
+                    width: '100%',
+                    padding: '2rem',
+                    textAlign: 'center',
+                }}>
+                    <p style={{ color: 'var(--error)', marginBottom: '1.25rem', fontSize: '0.95rem' }}>
+                        {sessionError}
+                    </p>
+                    <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={loadDashboard}
+                    >
+                        Retry
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    if (loadingSession || !user) {
+        return (
+            <div style={{ minHeight: '100vh', position: 'relative', zIndex: 1 }} aria-busy="true" aria-label="Loading dashboard">
+                <header style={{
+                    padding: '1.5rem 2rem',
+                    borderBottom: '1px solid var(--glass-border)',
+                    background: 'var(--glass-bg)',
+                }}>
+                    <div className="container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ width: '140px', height: '28px', borderRadius: '8px', background: 'rgba(255,255,255,0.08)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                        <div style={{ width: '160px', height: '32px', borderRadius: '8px', background: 'rgba(255,255,255,0.08)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                    </div>
+                </header>
+                <main className="container" style={{ padding: '2rem 1rem' }}>
+                    <div style={{ display: 'flex', gap: '1rem', marginBottom: '2rem', borderBottom: '1px solid var(--glass-border)', paddingBottom: '1rem' }}>
+                        <div style={{ width: '100px', height: '24px', borderRadius: '6px', background: 'rgba(255,255,255,0.08)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                        <div style={{ width: '120px', height: '24px', borderRadius: '6px', background: 'rgba(255,255,255,0.08)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                    </div>
+                    <div className="glass-card" style={{ padding: '3rem', textAlign: 'center' }}>
+                        <div style={{ width: '240px', height: '32px', margin: '0 auto 1rem', borderRadius: '8px', background: 'rgba(255,255,255,0.08)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                        <div style={{ width: '360px', maxWidth: '100%', height: '18px', margin: '0 auto 2rem', borderRadius: '6px', background: 'rgba(255,255,255,0.06)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                        <div style={{ maxWidth: '800px', height: '220px', margin: '0 auto', borderRadius: 'var(--radius-xl)', background: 'rgba(255,255,255,0.04)', border: '2px dashed var(--glass-border)', animation: 'pulse 1.5s ease-in-out infinite' }} />
+                    </div>
+                </main>
             </div>
         );
     }
@@ -372,7 +474,7 @@ export default function DashboardPage() {
                                         padding: '0.75rem 2rem',
                                         borderRadius: 'var(--radius-lg)',
                                         border: 'none',
-                                        background: uploadMode === 'file' ? 'var(--primary)' : 'transparent',
+                                        background: uploadMode === 'file' ? '#4f46e5' : 'transparent',
                                         color: uploadMode === 'file' ? 'white' : 'var(--text-secondary)',
                                         fontWeight: 600,
                                         cursor: 'pointer',
@@ -387,7 +489,7 @@ export default function DashboardPage() {
                                         padding: '0.75rem 2rem',
                                         borderRadius: 'var(--radius-lg)',
                                         border: 'none',
-                                        background: uploadMode === 'link' ? 'var(--primary)' : 'transparent',
+                                        background: uploadMode === 'link' ? '#4f46e5' : 'transparent',
                                         color: uploadMode === 'link' ? 'white' : 'var(--text-secondary)',
                                         fontWeight: 600,
                                         cursor: 'pointer',
@@ -399,16 +501,20 @@ export default function DashboardPage() {
                             </div>
 
                             {error && (
-                                <div style={{
-                                    padding: '1rem',
-                                    background: 'rgba(251, 113, 133, 0.1)',
-                                    border: '1px solid rgba(251, 113, 133, 0.2)',
-                                    borderRadius: 'var(--radius-md)',
-                                    color: 'var(--error)',
-                                    marginBottom: '2rem',
-                                    maxWidth: '600px',
-                                    margin: '0 auto 2rem'
-                                }}>
+                                <div
+                                    role="alert"
+                                    aria-live="polite"
+                                    style={{
+                                        padding: '1rem',
+                                        background: 'rgba(251, 113, 133, 0.1)',
+                                        border: '1px solid rgba(251, 113, 133, 0.2)',
+                                        borderRadius: 'var(--radius-md)',
+                                        color: 'var(--error)',
+                                        marginBottom: '2rem',
+                                        maxWidth: '600px',
+                                        margin: '0 auto 2rem'
+                                    }}
+                                >
                                     {error}
                                 </div>
                             )}
@@ -423,7 +529,8 @@ export default function DashboardPage() {
                                         cursor: 'pointer',
                                         background: 'rgba(255, 255, 255, 0.01)',
                                         maxWidth: '800px',
-                                        margin: '0 auto'
+                                        margin: '0 auto',
+                                        position: 'relative'
                                     }}
                                     onClick={() => fileInputRef.current?.click()}
                                     onDragOver={(e) => {
@@ -440,18 +547,37 @@ export default function DashboardPage() {
                                         e.currentTarget.style.borderColor = 'var(--glass-border)';
                                         e.currentTarget.style.background = 'rgba(255, 255, 255, 0.01)';
                                         if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-                                            setFile(e.dataTransfer.files[0]);
-                                            setError('');
-                                            setCurrentSummary(null);
+                                            const dropped = e.dataTransfer.files[0];
+                                            const validationError = validateUploadFile(dropped);
+                                            if (validationError) {
+                                                setFile(null);
+                                                setError(validationError);
+                                                setCurrentSummary(null);
+                                            } else {
+                                                setFile(dropped);
+                                                setError('');
+                                                setCurrentSummary(null);
+                                            }
                                         }
                                     }}
                                 >
                                     <input
+                                        id="file-upload"
                                         ref={fileInputRef}
                                         type="file"
                                         onChange={handleFileChange}
                                         accept=".pdf,.docx,.txt,.mp3,.wav,.m4a,.mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.heic"
-                                        style={{ display: 'none' }}
+                                        style={{
+                                            position: 'absolute',
+                                            width: '1px',
+                                            height: '1px',
+                                            padding: 0,
+                                            margin: '-1px',
+                                            overflow: 'hidden',
+                                            clip: 'rect(0, 0, 0, 0)',
+                                            whiteSpace: 'nowrap',
+                                            border: 0
+                                        }}
                                         disabled={uploading}
                                     />
                                     <div style={{
@@ -469,11 +595,15 @@ export default function DashboardPage() {
                                         {uploading ? <div className="spinner" style={{ width: '30px', height: '30px', borderWidth: '3px' }}></div> : '✨'}
                                     </div>
 
-                                    <h3 style={{ fontSize: '1.25rem', fontWeight: 600, marginBottom: '0.5rem' }}>
+                                    <label
+                                        htmlFor="file-upload"
+                                        onClick={(e) => e.stopPropagation()}
+                                        style={{ display: 'block', fontSize: '1.25rem', fontWeight: 600, marginBottom: '0.5rem', cursor: 'pointer' }}
+                                    >
                                         {file ? file.name : 'Click to upload or drag and drop'}
-                                    </h3>
+                                    </label>
                                     <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-                                        {file ? `${formatFileSize(file.size)} - Ready to analyze` : 'Max size: 500MB (Auto-compressed) • PDF, DOCX, Video, Audio, Images'}
+                                        {file ? `${formatFileSize(file.size)} - Ready to analyze` : `Max size: ${MAX_FILE_MB}MB • PDF, DOCX, Video, Audio, Images`}
                                     </p>
                                 </div>
                             ) : (
@@ -517,12 +647,19 @@ export default function DashboardPage() {
                                         <span>{uploadMode === 'link' ? 'Downloading & Processing...' : (progress < 90 ? 'Uploading...' : 'Analyzing & Optimizing...')}</span>
                                         <span>{progress}%</span>
                                     </div>
-                                    <div style={{
-                                        height: '6px',
-                                        background: 'var(--bg-tertiary)',
-                                        borderRadius: 'var(--radius-xl)',
-                                        overflow: 'hidden'
-                                    }}>
+                                    <div
+                                        role="progressbar"
+                                        aria-valuemin={0}
+                                        aria-valuemax={100}
+                                        aria-valuenow={progress}
+                                        aria-label="Upload progress"
+                                        style={{
+                                            height: '6px',
+                                            background: 'var(--bg-tertiary)',
+                                            borderRadius: 'var(--radius-xl)',
+                                            overflow: 'hidden'
+                                        }}
+                                    >
                                         <div style={{
                                             height: '100%',
                                             width: `${progress}%`,
@@ -534,19 +671,33 @@ export default function DashboardPage() {
                                 </div>
                             )}
 
-                            <button
-                                className="btn btn-primary"
-                                onClick={handleUpload}
-                                disabled={(uploadMode === 'file' && !file) || (uploadMode === 'link' && !urlInput) || uploading}
-                                style={{
-                                    marginTop: '2.5rem',
-                                    padding: '1rem 3rem',
-                                    fontSize: '1.1rem',
-                                    boxShadow: '0 10px 30px -10px var(--primary)'
-                                }}
-                            >
-                                {uploading ? 'Processing...' : 'Summarize Now'}
-                            </button>
+                            <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', marginTop: '2.5rem' }}>
+                                <button
+                                    className="btn btn-primary"
+                                    onClick={handleUpload}
+                                    disabled={(uploadMode === 'file' && !file) || (uploadMode === 'link' && !urlInput) || uploading}
+                                    style={{
+                                        padding: '1rem 3rem',
+                                        fontSize: '1.1rem',
+                                        boxShadow: '0 10px 30px -10px var(--primary)'
+                                    }}
+                                >
+                                    {uploading ? 'Processing...' : 'Summarize Now'}
+                                </button>
+                                {uploading && uploadMode === 'file' && (
+                                    <button
+                                        type="button"
+                                        className="btn btn-secondary"
+                                        onClick={handleCancelUpload}
+                                        style={{
+                                            padding: '1rem 2rem',
+                                            fontSize: '1.1rem'
+                                        }}
+                                    >
+                                        Cancel
+                                    </button>
+                                )}
+                            </div>
                         </div>
 
                         {/* Current Summary */}
@@ -774,29 +925,37 @@ export default function DashboardPage() {
                                     <div
                                         key={summary.id}
                                         className="glass-card"
-                                        onClick={() => {
-                                            setCurrentSummary(summary);
-                                            setActiveTab('upload');
-                                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                                        }}
                                         style={{
                                             display: 'flex',
                                             flexDirection: 'column',
                                             height: '100%',
                                             position: 'relative',
                                             overflow: 'hidden',
-                                            cursor: 'pointer',
                                             transition: 'all 0.2s ease',
                                         }}
                                     >
-                                        <div style={{
-                                            padding: '1.5rem',
-                                            borderBottom: '1px solid var(--glass-border)',
-                                            display: 'flex',
-                                            justifyContent: 'space-between',
-                                            alignItems: 'start'
-                                        }}>
-                                            <div style={{ overflow: 'hidden' }}>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setCurrentSummary(summary);
+                                                setActiveTab('upload');
+                                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                                            }}
+                                            style={{
+                                                background: 'none',
+                                                border: 'none',
+                                                color: 'inherit',
+                                                textAlign: 'left',
+                                                cursor: 'pointer',
+                                                padding: '1.5rem',
+                                                borderBottom: '1px solid var(--glass-border)',
+                                                display: 'flex',
+                                                justifyContent: 'space-between',
+                                                alignItems: 'start',
+                                                width: '100%',
+                                            }}
+                                        >
+                                            <div style={{ overflow: 'hidden', width: '100%' }}>
                                                 <div style={{
                                                     fontSize: '0.75rem',
                                                     fontWeight: 700,
@@ -817,7 +976,7 @@ export default function DashboardPage() {
                                                     {summary.fileName}
                                                 </h3>
                                             </div>
-                                        </div>
+                                        </button>
 
                                         <div style={{ padding: '1.5rem', flex: 1 }}>
                                             <p style={{

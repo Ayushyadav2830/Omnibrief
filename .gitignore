@@ -5,6 +5,8 @@
 
 # testing
 /coverage
+/test-results
+/playwright-report
 
 # next.js
 /.next/
@@ -40,6 +42,7 @@ next-env.d.ts
 # database
 # (users.json tracked for serverless baseline)
 data/summaries.json
+data/login-attempts.json
 
 # temporary & media files
 /tmp

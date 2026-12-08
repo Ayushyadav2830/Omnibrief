@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { cookies } from 'next/headers';
+import { NextResponse } from 'next/server';
 import { getEnv } from './env';
 
 const JWT_SECRET = getEnv().JWT_SECRET;
@@ -39,4 +40,10 @@ export function getTokenFromRequest(request: Request): string | null {
 
     // Also check cookies if needed
     return null;
+}
+
+export function withPrivateNoStore(response: NextResponse): NextResponse {
+    response.headers.set('Cache-Control', 'private, no-store, max-age=0');
+    response.headers.set('Vary', 'Cookie');
+    return response;
 }

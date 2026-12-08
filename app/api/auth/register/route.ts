@@ -1,14 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { saveUser, findUserByEmail } from '@/lib/database';
-import { generateToken } from '@/lib/auth';
+import { saveUser, findUserByEmail, DuplicateEmailError } from '@/lib/database';
+import { generateToken, withPrivateNoStore } from '@/lib/auth';
 import { randomUUID } from 'crypto';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 
+export const runtime = 'nodejs';
+
 const registerSchema = z.object({
     name: z.string().min(2, 'Name must be at least 2 characters'),
-    email: z.string().email('Invalid email address'),
+    email: z.string().trim().email('Invalid email address'),
     password: z.string().min(6, 'Password must be at least 6 characters'),
 });
 
@@ -16,7 +18,7 @@ export async function POST(request: NextRequest) {
     const ip = getClientIp(request);
     const rateLimit = checkRateLimit(`register:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
-        return createRateLimitResponse(rateLimit.reset);
+        return withPrivateNoStore(createRateLimitResponse(rateLimit.reset));
     }
 
     try {
@@ -24,37 +26,22 @@ export async function POST(request: NextRequest) {
         const validation = registerSchema.safeParse(body);
 
         if (!validation.success) {
-            return NextResponse.json(
+            return withPrivateNoStore(NextResponse.json(
                 { success: false, error: validation.error.errors[0].message },
                 { status: 400 }
-            );
+            ));
         }
 
         const { name, email, password } = validation.data;
+        const normalizedEmail = email.trim().toLowerCase();
 
         // Check if user already exists
-        const existingUser = await findUserByEmail(email);
+        const existingUser = await findUserByEmail(normalizedEmail);
         if (existingUser) {
-            const isValidPassword = await bcrypt.compare(password, existingUser.password);
-            if (isValidPassword) {
-                const token = generateToken({ userId: existingUser.id, email: existingUser.email });
-                const response = NextResponse.json({
-                    success: true,
-                    user: { id: existingUser.id, name: existingUser.name, email: existingUser.email, createdAt: existingUser.createdAt }
-                });
-                response.cookies.set('token', token, {
-                    httpOnly: true,
-                    secure: process.env.NODE_ENV === 'production',
-                    sameSite: 'lax',
-                    maxAge: 7 * 24 * 60 * 60,
-                    path: '/',
-                });
-                return response;
-            }
-            return NextResponse.json(
-                { success: false, error: 'User already exists. Please log in with your password.' },
-                { status: 400 }
-            );
+            return withPrivateNoStore(NextResponse.json(
+                { success: false, error: 'An account with this email already exists.' },
+                { status: 409 }
+            ));
         }
 
         // Hash password
@@ -64,7 +51,7 @@ export async function POST(request: NextRequest) {
         const user = {
             id: randomUUID(),
             name,
-            email,
+            email: normalizedEmail,
             password: hashedPassword,
             createdAt: new Date().toISOString(),
         };
@@ -82,7 +69,7 @@ export async function POST(request: NextRequest) {
                 email: user.email,
                 createdAt: user.createdAt,
             },
-        });
+        }, { status: 201 });
 
         // Set cookie
         response.cookies.set('token', token, {
@@ -93,12 +80,18 @@ export async function POST(request: NextRequest) {
             path: '/',
         });
 
-        return response;
-    } catch (error) {
+        return withPrivateNoStore(response);
+    } catch (error: any) {
+        if (error instanceof DuplicateEmailError || error?.code === 'P2002') {
+            return withPrivateNoStore(NextResponse.json(
+                { success: false, error: 'An account with this email already exists.' },
+                { status: 409 }
+            ));
+        }
         console.error('Registration error:', error);
-        return NextResponse.json(
+        return withPrivateNoStore(NextResponse.json(
             { success: false, error: 'Registration failed' },
             { status: 500 }
-        );
+        ));
     }
 }
