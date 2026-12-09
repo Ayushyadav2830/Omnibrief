@@ -1,41 +1,55 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { checkRateLimit, clearRateLimitStore } from '../lib/rate-limit';
+import { describe, it, expect, afterAll } from 'vitest';
+import { randomUUID } from 'crypto';
+import { consumeRateLimit, refundRateLimit } from '../lib/rate-limit';
+import { closePool } from '../lib/db';
 
-describe('Rate Limiter', () => {
-  beforeEach(() => {
-    clearRateLimitStore();
-  });
+const hasTestDb = Boolean(process.env.TEST_DATABASE_URL?.trim());
+if (!hasTestDb) {
+    console.log('Skipping Postgres rate-limit integration tests: TEST_DATABASE_URL is not set.');
+}
 
-  it('should allow requests within limit', () => {
-    const res1 = checkRateLimit('user1', { limit: 3, windowMs: 60000 });
-    expect(res1.success).toBe(true);
-    expect(res1.remaining).toBe(2);
+describe.skipIf(!hasTestDb)('PostgreSQL Atomic Rate Limiter Tests', () => {
+    afterAll(async () => {
+        await closePool();
+    });
 
-    const res2 = checkRateLimit('user1', { limit: 3, windowMs: 60000 });
-    expect(res2.success).toBe(true);
-    expect(res2.remaining).toBe(1);
+    it('20 concurrent consumeRateLimit calls with limit 5 allow exactly 5 and block 15', async () => {
+        const key = `test:atomic:${randomUUID()}`;
+        const results = await Promise.all(
+            Array.from({ length: 20 }, () =>
+                consumeRateLimit(key, { limit: 5, windowMs: 60_000 })
+            )
+        );
 
-    const res3 = checkRateLimit('user1', { limit: 3, windowMs: 60000 });
-    expect(res3.success).toBe(true);
-    expect(res3.remaining).toBe(0);
-  });
+        const allowed = results.filter((r) => r.success);
+        const blocked = results.filter((r) => !r.success);
 
-  it('should block requests exceeding the limit', () => {
-    checkRateLimit('user2', { limit: 2, windowMs: 60000 });
-    checkRateLimit('user2', { limit: 2, windowMs: 60000 });
+        expect(allowed).toHaveLength(5);
+        expect(blocked).toHaveLength(15);
+    });
 
-    const blockedRes = checkRateLimit('user2', { limit: 2, windowMs: 60000 });
-    expect(blockedRes.success).toBe(false);
-    expect(blockedRes.remaining).toBe(0);
-  });
+    it('resets count after the window expires', async () => {
+        const key = `test:expiry:${randomUUID()}`;
+        const first = await consumeRateLimit(key, { limit: 1, windowMs: 50 });
+        expect(first.success).toBe(true);
 
-  it('should maintain independent limits per identifier', () => {
-    const resA = checkRateLimit('clientA', { limit: 2, windowMs: 60000 });
-    const resB = checkRateLimit('clientB', { limit: 2, windowMs: 60000 });
+        const second = await consumeRateLimit(key, { limit: 1, windowMs: 50 });
+        expect(second.success).toBe(false);
 
-    expect(resA.success).toBe(true);
-    expect(resB.success).toBe(true);
-    expect(resA.remaining).toBe(1);
-    expect(resB.remaining).toBe(1);
-  });
+        await new Promise((resolve) => setTimeout(resolve, 90));
+
+        const third = await consumeRateLimit(key, { limit: 1, windowMs: 50 });
+        expect(third.success).toBe(true);
+    });
+
+    it('refundRateLimit decrements count safely', async () => {
+        const key = `test:refund:${randomUUID()}`;
+        const r1 = await consumeRateLimit(key, { limit: 1, windowMs: 60_000 });
+        expect(r1.success).toBe(true);
+
+        await refundRateLimit(key);
+
+        const r2 = await consumeRateLimit(key, { limit: 1, windowMs: 60_000 });
+        expect(r2.success).toBe(true);
+    });
 });
