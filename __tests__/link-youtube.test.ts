@@ -12,7 +12,7 @@ const {
     mockCheckRateLimit,
     mockGenerateSummary,
     mockProcessFileWithAI,
-    mockFetchTranscript,
+    mockFetchYouTubeTranscriptText,
     mockUndiciFetch,
     mockResolvePinned,
     mockCreateDispatcher,
@@ -25,7 +25,7 @@ const {
     mockCheckRateLimit: vi.fn(),
     mockGenerateSummary: vi.fn(),
     mockProcessFileWithAI: vi.fn(),
-    mockFetchTranscript: vi.fn(),
+    mockFetchYouTubeTranscriptText: vi.fn(),
     mockUndiciFetch: vi.fn(),
     mockResolvePinned: vi.fn(),
     mockCreateDispatcher: vi.fn(),
@@ -60,11 +60,13 @@ vi.mock('@/lib/file-processing', () => ({
     processFileWithAI: mockProcessFileWithAI,
 }));
 
-vi.mock('youtube-transcript', () => ({
-    YoutubeTranscript: {
-        fetchTranscript: mockFetchTranscript,
-    },
-}));
+vi.mock('@/lib/youtube-transcript', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../lib/youtube-transcript')>();
+    return {
+        ...actual,
+        fetchYouTubeTranscriptText: mockFetchYouTubeTranscriptText,
+    };
+});
 
 vi.mock('undici', () => ({
     fetch: mockUndiciFetch,
@@ -162,10 +164,12 @@ describe('/api/process-url Routing & Failure Semantics', () => {
     });
 
     it('uses transcript-first for YouTube and skips audio download when transcript is available', async () => {
-        mockFetchTranscript.mockResolvedValueOnce([
-            { text: 'Welcome to the architecture walkthrough.', offset: 0, duration: 2000 },
-            { text: 'Today we cover distributed caching and latency targets.', offset: 2500, duration: 3000 },
-        ]);
+        mockFetchYouTubeTranscriptText.mockResolvedValueOnce({
+            ok: true,
+            source: 'innertube-android',
+            segmentCount: 2,
+            text: '[00:00] Welcome to the architecture walkthrough.\n[00:02] Today we cover distributed caching and latency targets.',
+        });
         mockGenerateSummary.mockResolvedValueOnce({
             summary: 'Walkthrough of distributed caching and latency targets.',
             keyPoints: ['Covers distributed caching', 'Discusses latency targets'],
@@ -189,10 +193,12 @@ describe('/api/process-url Routing & Failure Semantics', () => {
     });
 
     it('returns 502 without audio fallback or saveSummary when transcript summary fails', async () => {
-        mockFetchTranscript.mockResolvedValueOnce([
-            { text: 'Transcript segment one for testing failure.', offset: 0, duration: 2000 },
-            { text: 'Transcript segment two for testing failure.', offset: 2000, duration: 2000 },
-        ]);
+        mockFetchYouTubeTranscriptText.mockResolvedValueOnce({
+            ok: true,
+            source: 'innertube-ios',
+            segmentCount: 2,
+            text: '[00:00] Transcript segment one.\n[00:02] Transcript segment two.',
+        });
         mockGenerateSummary.mockRejectedValueOnce(new SummaryGenerationError());
 
         const req = new Request('http://localhost/api/process-url', {
@@ -208,23 +214,84 @@ describe('/api/process-url Routing & Failure Semantics', () => {
         expect(mockSaveSummary).not.toHaveBeenCalled();
     });
 
-    it('falls back to audio download when YouTube transcript is unavailable', async () => {
-        mockFetchTranscript.mockRejectedValueOnce(new Error('Transcript disabled'));
+    it('returns 422 blocking message (never "no captions") when blocked + audio bot fails', async () => {
+        mockFetchYouTubeTranscriptText.mockResolvedValueOnce({ ok: false, reason: 'blocked' });
         mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb?: any) => {
             if (typeof cb === 'function') cb(new Error('yt-dlp missing'));
         });
-        mockYtdlGetInfo.mockRejectedValueOnce(new Error('No stream in test'));
+        mockYtdlGetInfo.mockRejectedValueOnce(new Error('Sign in to confirm you’re not a bot'));
 
         const req = new Request('http://localhost/api/process-url', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }),
+            body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' }),
         });
 
         const res = await processUrlPOST(req as any);
+        const body = await res.json();
         expect(res.status).toBe(422);
-        expect(mockYtdlGetInfo).toHaveBeenCalled();
+        expect(body.error).toContain('blocking transcript and audio access');
+        expect(body.error.toLowerCase()).not.toContain('no captions');
         expect(mockSaveSummary).not.toHaveBeenCalled();
+    });
+
+    it('returns 422 no-captions/verification message when no_captions + audio bot fails', async () => {
+        mockFetchYouTubeTranscriptText.mockResolvedValueOnce({ ok: false, reason: 'no_captions' });
+        mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb?: any) => {
+            if (typeof cb === 'function') cb(new Error('yt-dlp missing'));
+        });
+        mockYtdlGetInfo.mockRejectedValueOnce(new Error('Sign in to confirm you’re not a bot'));
+
+        const req = new Request('http://localhost/api/process-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=BaW_jenozKc' }),
+        });
+
+        const res = await processUrlPOST(req as any);
+        const body = await res.json();
+        expect(res.status).toBe(422);
+        expect(body.error).toContain('no captions and requires verification');
+        expect(mockSaveSummary).not.toHaveBeenCalled();
+    });
+
+    it('returns 200 when no_captions falls back to yt-dlp audio and succeeds', async () => {
+        mockFetchYouTubeTranscriptText.mockResolvedValueOnce({ ok: false, reason: 'no_captions' });
+        const fs = await import('fs/promises');
+        const path = await import('path');
+        const os = await import('os');
+
+        mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb?: any) => {
+            const outIdx = args.indexOf('-o');
+            if (outIdx !== -1) {
+                const target = args[outIdx + 1].replace('.%(ext)s', '.mp3');
+                fs.mkdir(path.dirname(target), { recursive: true })
+                    .then(() => fs.writeFile(target, Buffer.from('fake-mp3')))
+                    .then(() => cb?.(null, { stdout: '', stderr: '' }))
+                    .catch((err) => cb?.(err));
+                return;
+            }
+            cb?.(null, { stdout: JSON.stringify({ title: 'Audio Fallback Video' }), stderr: '' });
+        });
+        mockProcessFileWithAI.mockResolvedValueOnce({
+            fileType: 'audio',
+            summary: 'Summarized from audio fallback.',
+            keyPoints: ['Audio point 1'],
+        });
+
+        const req = new Request('http://localhost/api/process-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=BaW_jenozKc' }),
+        });
+
+        const res = await processUrlPOST(req as any);
+        const body = await res.json();
+        expect(res.status).toBe(200);
+        expect(body.success).toBe(true);
+        expect(mockProcessFileWithAI).toHaveBeenCalledTimes(1);
+        expect(mockSaveSummary).toHaveBeenCalledTimes(1);
+        void os;
     });
 
     it('routes HTML responses to Readability article extraction and returns 502 without saving on summary failure', async () => {
