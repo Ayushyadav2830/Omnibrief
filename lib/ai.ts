@@ -1,12 +1,18 @@
 import Groq from 'groq-sdk';
 import fs from 'fs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
+
+const AI_CALL_TIMEOUT_MS = 20_000;
+const GENERIC_TEXT_ERROR = "We couldn't generate a summary right now. Please try again.";
+const GENERIC_MEDIA_ERROR = "We couldn't process this media file right now. Please try again.";
+const GENERIC_IMAGE_ERROR = "We couldn't analyze this image right now. Please try again.";
 
 // Initialize AI Clients
 const groq = new Groq({
     apiKey: process.env.GROQ_API_KEY || '',
-    timeout: 600000,
-    maxRetries: 2,
+    timeout: AI_CALL_TIMEOUT_MS,
+    maxRetries: 1,
 });
 
 const genAI = new GoogleGenerativeAI(process.env.GOOGLE_AI_API_KEY || '');
@@ -31,10 +37,17 @@ export interface AISummaryResult {
     speakers?: { name: string; traits: string }[];
 }
 
-async function createGroqChatCompletion(prompt: string, jsonMode: boolean = true): Promise<string> {
+async function createGroqChatCompletion(
+    prompt: string,
+    jsonMode: boolean = true,
+    signal?: AbortSignal
+): Promise<string> {
     let lastError: any = null;
 
     for (const model of TEXT_MODELS) {
+        if (signal?.aborted) {
+            throw new ProcessingTimeoutError();
+        }
         try {
             const options: any = {
                 messages: [{ role: 'user', content: prompt }],
@@ -44,10 +57,13 @@ async function createGroqChatCompletion(prompt: string, jsonMode: boolean = true
             if (jsonMode) {
                 options.response_format = { type: 'json_object' };
             }
-            const completion = await groq.chat.completions.create(options);
+            const completion = await groq.chat.completions.create(options, { signal });
             const content = completion.choices[0]?.message?.content;
             if (content) return content;
         } catch (error: any) {
+            if (isProcessingAbort(error, signal)) {
+                throw error;
+            }
             console.warn(`Groq model ${model} failed:`, error?.message || error);
             lastError = error;
             continue;
@@ -56,7 +72,15 @@ async function createGroqChatCompletion(prompt: string, jsonMode: boolean = true
     throw lastError || new Error('All Groq text models failed');
 }
 
-export async function generateSummary(content: string, fileType: string): Promise<AISummaryResult> {
+export async function generateSummary(
+    content: string,
+    fileType: string,
+    signal?: AbortSignal
+): Promise<AISummaryResult> {
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
+    }
+
     const prompt = `Task: Summarize the following ${fileType} content for a busy professional.
 Goal: maximize time savings.
     
@@ -79,31 +103,43 @@ Response Format (JSON):
     if (apiKey && apiKey !== 'your_gemini_api_key_here') {
         try {
             console.log('[AI] Generating document text summary with Gemini...');
-            const model = genAI.getGenerativeModel({ model: MEDIA_MODEL_GEMINI });
-            const result = await model.generateContent(prompt);
+            const model = genAI.getGenerativeModel(
+                { model: MEDIA_MODEL_GEMINI },
+                { timeout: AI_CALL_TIMEOUT_MS }
+            );
+            const result = await model.generateContent(prompt, { signal } as any);
             const text = result.response.text();
             const jsonMatch = text.match(/\{[\s\S]*\}/);
             return parseAIResponse(jsonMatch ? jsonMatch[0] : text);
         } catch (geminiError: any) {
+            if (isProcessingAbort(geminiError, signal)) {
+                throw geminiError;
+            }
             console.warn('[AI] Gemini text summary failed, falling back to Groq:', geminiError?.message || geminiError);
         }
     }
 
     // Fallback: Try Groq chat completion
     try {
-        const text = await createGroqChatCompletion(prompt, true);
+        const text = await createGroqChatCompletion(prompt, true, signal);
         return parseAIResponse(text);
     } catch (error: any) {
+        if (isProcessingAbort(error, signal)) {
+            throw error;
+        }
         console.error('AI text summary error (JSON mode):', error);
 
         try {
             console.log('Retrying without strict JSON mode...');
-            const text = await createGroqChatCompletion(prompt + "\n\Please output valid JSON.", false);
+            const text = await createGroqChatCompletion(prompt + "\nPlease output valid JSON.", false, signal);
             return parseAIResponse(text);
         } catch (retryError: any) {
+            if (isProcessingAbort(retryError, signal)) {
+                throw retryError;
+            }
             console.error('AI text summary retry failed:', retryError);
             return {
-                summary: `Failed to generate summary. Error: ${error.message || 'Unknown error'}`,
+                summary: GENERIC_TEXT_ERROR,
                 keyPoints: []
             };
         }
@@ -113,13 +149,23 @@ Response Format (JSON):
 /**
  * Multimodal PDF Analysis for Scanned PDFs, Certificates & Image PDFs
  */
-export async function generatePDFVisionSummary(filePath: string): Promise<AISummaryResult> {
+export async function generatePDFVisionSummary(
+    filePath: string,
+    signal?: AbortSignal
+): Promise<AISummaryResult> {
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
+    }
+
     const apiKey = process.env.GOOGLE_AI_API_KEY;
 
     if (apiKey && apiKey !== 'your_gemini_api_key_here') {
         try {
             console.log('[AI] Processing Scanned / Image PDF using Gemini Multimodal Engine...');
-            const model = genAI.getGenerativeModel({ model: MEDIA_MODEL_GEMINI });
+            const model = genAI.getGenerativeModel(
+                { model: MEDIA_MODEL_GEMINI },
+                { timeout: AI_CALL_TIMEOUT_MS }
+            );
             const fileData = await fs.promises.readFile(filePath);
 
             const prompt = `
@@ -136,15 +182,18 @@ export async function generatePDFVisionSummary(filePath: string): Promise<AISumm
                 }
             `;
 
-            const result = await model.generateContent([
-                prompt,
-                {
-                    inlineData: {
-                        data: fileData.toString('base64'),
-                        mimeType: 'application/pdf'
+            const result = await model.generateContent(
+                [
+                    prompt,
+                    {
+                        inlineData: {
+                            data: fileData.toString('base64'),
+                            mimeType: 'application/pdf'
+                        }
                     }
-                }
-            ]);
+                ],
+                { signal } as any
+            );
 
             const response = await result.response;
             const text = response.text();
@@ -153,8 +202,15 @@ export async function generatePDFVisionSummary(filePath: string): Promise<AISumm
 
             return parseAIResponse(jsonStr);
         } catch (error: any) {
+            if (isProcessingAbort(error, signal)) {
+                throw error;
+            }
             console.warn('Gemini PDF Vision analysis failed:', error?.message || error);
         }
+    }
+
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
     }
 
     // Fallback: Run Tesseract OCR on file
@@ -167,9 +223,12 @@ export async function generatePDFVisionSummary(filePath: string): Promise<AISumm
 
         const extractedText = ret.data.text;
         if (extractedText && extractedText.trim().length > 20) {
-            return generateSummary(extractedText, 'Scanned Document (OCR)');
+            return generateSummary(extractedText, 'Scanned Document (OCR)', signal);
         }
     } catch (ocrError) {
+        if (isProcessingAbort(ocrError, signal)) {
+            throw ocrError;
+        }
         console.warn('Tesseract OCR fallback failed:', ocrError);
     }
 
@@ -180,19 +239,30 @@ export async function generatePDFVisionSummary(filePath: string): Promise<AISumm
 }
 
 /**
- * Advanced Media Summary using Google Gemini 1.5 Flash
+ * Advanced Media Summary using Google Gemini
  * Handles Video/Audio with Speaker Identification and Smart Chapters
  */
-export async function generateMediaSummary(filePath: string, mimeType: string): Promise<AISummaryResult> {
+export async function generateMediaSummary(
+    filePath: string,
+    mimeType: string,
+    signal?: AbortSignal
+): Promise<AISummaryResult> {
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
+    }
+
     const apiKey = process.env.GOOGLE_AI_API_KEY;
 
     if (!apiKey || apiKey === 'your_gemini_api_key_here') {
         console.warn("[AI] Gemini Key missing. Falling back to Groq pipeline.");
-        return generateGroqMediaSummary(filePath);
+        return generateGroqMediaSummary(filePath, signal);
     }
 
     try {
-        const model = genAI.getGenerativeModel({ model: MEDIA_MODEL_GEMINI });
+        const model = genAI.getGenerativeModel(
+            { model: MEDIA_MODEL_GEMINI },
+            { timeout: AI_CALL_TIMEOUT_MS }
+        );
         const fileData = await fs.promises.readFile(filePath);
 
         const prompt = `
@@ -213,15 +283,18 @@ export async function generateMediaSummary(filePath: string, mimeType: string): 
             }
         `;
 
-        const result = await model.generateContent([
-            prompt,
-            {
-                inlineData: {
-                    data: fileData.toString('base64'),
-                    mimeType: mimeType
+        const result = await model.generateContent(
+            [
+                prompt,
+                {
+                    inlineData: {
+                        data: fileData.toString('base64'),
+                        mimeType: mimeType
+                    }
                 }
-            }
-        ]);
+            ],
+            { signal } as any
+        );
 
         const response = await result.response;
         const text = response.text();
@@ -232,22 +305,34 @@ export async function generateMediaSummary(filePath: string, mimeType: string): 
         return parseAIResponse(jsonStr);
 
     } catch (error: any) {
+        if (isProcessingAbort(error, signal)) {
+            throw error;
+        }
         console.error('Gemini media analysis failed:', error);
-        const geminiError = error.message || 'Unknown Gemini error';
 
         console.log('Falling back to Groq media analysis...');
-        return generateGroqMediaSummary(filePath, geminiError);
+        return generateGroqMediaSummary(filePath, signal);
     }
 }
 
-async function generateGroqMediaSummary(filePath: string, previousError?: string): Promise<AISummaryResult> {
+async function generateGroqMediaSummary(
+    filePath: string,
+    signal?: AbortSignal
+): Promise<AISummaryResult> {
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
+    }
+
     try {
-        const translation = await groq.audio.transcriptions.create({
-            file: fs.createReadStream(filePath),
-            model: AUDIO_MODEL_GROQ,
-            response_format: 'json',
-            temperature: 0.0
-        });
+        const translation = await groq.audio.transcriptions.create(
+            {
+                file: fs.createReadStream(filePath),
+                model: AUDIO_MODEL_GROQ,
+                response_format: 'json',
+                temperature: 0.0
+            },
+            { signal }
+        );
 
         const transcript = translation.text;
 
@@ -255,25 +340,30 @@ async function generateGroqMediaSummary(filePath: string, previousError?: string
         
         Transcript: ${transcript.substring(0, 15000)}`;
 
-        const text = await createGroqChatCompletion(summaryPrompt, true);
+        const text = await createGroqChatCompletion(summaryPrompt, true, signal);
         return parseAIResponse(text);
     } catch (error: any) {
+        if (isProcessingAbort(error, signal)) {
+            throw error;
+        }
         console.error('Groq media analysis failed:', error);
 
-        let errorMessage = `Media analysis failed.`;
-        if (previousError) {
-            errorMessage += `\nGemini Error: ${previousError}`;
-        }
-        errorMessage += `\nGroq Error: ${error.message || 'Unknown error'}`;
-
         return {
-            summary: errorMessage,
+            summary: GENERIC_MEDIA_ERROR,
             keyPoints: []
         };
     }
 }
 
-export async function generateImageSummary(base64Image: string, mimeType: string): Promise<AISummaryResult> {
+export async function generateImageSummary(
+    base64Image: string,
+    mimeType: string,
+    signal?: AbortSignal
+): Promise<AISummaryResult> {
+    if (signal?.aborted) {
+        throw new ProcessingTimeoutError();
+    }
+
     const imagePrompt = `Task: Provide a detailed professional analysis of this image.
 
 Requirements:
@@ -289,9 +379,10 @@ Response Format (STRICT JSON):
     // Gemini is the only working vision API — Groq has decommissioned all vision models
     const apiKey = process.env.GOOGLE_AI_API_KEY;
     if (!apiKey || apiKey === 'your_gemini_api_key_here') {
+        console.error('[AI] Image analysis skipped: Gemini API key not configured.');
         return {
-            summary: 'Image analysis requires a Google Gemini API key. Please add GOOGLE_AI_API_KEY to your .env.local file.',
-            keyPoints: ['Visit https://aistudio.google.com/app/apikey to get a free Gemini API key.']
+            summary: GENERIC_IMAGE_ERROR,
+            keyPoints: []
         };
     }
 
@@ -303,25 +394,37 @@ Response Format (STRICT JSON):
 
     let lastError: any = null;
     for (const modelName of geminiModels) {
+        if (signal?.aborted) {
+            throw new ProcessingTimeoutError();
+        }
         try {
             console.log(`[AI] Analyzing image with Gemini model: ${modelName}`);
-            const model = genAI.getGenerativeModel({ model: modelName });
-            const result = await model.generateContent([
-                imagePrompt,
-                { inlineData: { data: base64Image, mimeType } }
-            ]);
+            const model = genAI.getGenerativeModel(
+                { model: modelName },
+                { timeout: AI_CALL_TIMEOUT_MS }
+            );
+            const result = await model.generateContent(
+                [
+                    imagePrompt,
+                    { inlineData: { data: base64Image, mimeType } }
+                ],
+                { signal } as any
+            );
             const text = result.response.text();
             const jsonMatch = text.match(/\{[\s\S]*\}/);
             return parseAIResponse(jsonMatch ? jsonMatch[0] : text);
         } catch (err: any) {
+            if (isProcessingAbort(err, signal)) {
+                throw err;
+            }
             console.warn(`[AI] Gemini model ${modelName} failed:`, err?.message || err);
             lastError = err;
         }
     }
 
-    console.error('[AI] All Gemini image analysis models failed:', lastError?.message);
+    console.error('[AI] All Gemini image analysis models failed:', lastError?.message || lastError);
     return {
-        summary: `Failed to analyze image. Error: ${lastError?.message || 'Unknown error'}`,
+        summary: GENERIC_IMAGE_ERROR,
         keyPoints: []
     };
 }

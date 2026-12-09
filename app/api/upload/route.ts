@@ -7,8 +7,10 @@ import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
+import { createProcessingBudget, isProcessingAbort } from '@/lib/processing-budget';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set([
@@ -37,9 +39,11 @@ function isAllowedUploadFile(file: File): boolean {
 
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
+    const budget = createProcessingBudget();
     const ip = getClientIp(request);
     const rateLimit = await checkRateLimit(`upload:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
+        budget.clear();
         return createRateLimitResponse(rateLimit.reset);
     }
 
@@ -98,7 +102,7 @@ export async function POST(request: NextRequest) {
 
         let summaryData;
         try {
-            summaryData = await processFileWithAI(filePath, file.type, file.size, uploadsDir);
+            summaryData = await processFileWithAI(filePath, file.type, file.size, uploadsDir, budget.signal);
         } finally {
             // Cleanup original file
             if (filePath) await unlink(filePath).catch(console.error);
@@ -132,9 +136,23 @@ export async function POST(request: NextRequest) {
         if (filePath) await unlink(filePath).catch(() => { });
 
         console.error(`[upload][${requestId}] Error:`, error);
+        if (isProcessingAbort(error, budget.signal)) {
+            return NextResponse.json(
+                {
+                    success: false,
+                    error: 'This file is taking too long to process. Please try a smaller or shorter file.',
+                },
+                {
+                    status: 504,
+                    headers: { 'Cache-Control': 'private, no-store' },
+                }
+            );
+        }
         return NextResponse.json(
             { success: false, error: 'Failed to process file. Please try again.' },
             { status: 500 }
         );
+    } finally {
+        budget.clear();
     }
 }
