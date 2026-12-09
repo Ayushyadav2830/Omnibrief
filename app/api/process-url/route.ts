@@ -14,7 +14,17 @@ import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { DocumentExtractionError } from '@/lib/document-processor';
-import { SummaryGenerationError } from '@/lib/ai';
+import { generateSummary, SummaryGenerationError } from '@/lib/ai';
+import {
+    ArticleExtractionError,
+    extractArticleFromHtml,
+    isHtmlContentType,
+    MAX_HTML_BYTES,
+} from '@/lib/article-extractor';
+import {
+    extractYouTubeVideoId,
+    fetchYouTubeTranscriptText,
+} from '@/lib/youtube-transcript';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import {
     assertPublicHttpUrl,
@@ -38,6 +48,13 @@ const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or video URL.";
+
+class YouTubeFallbackError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'YouTubeFallbackError';
+    }
+}
 
 async function fetchWithValidatedRedirects(
     initialUrl: string,
@@ -130,6 +147,41 @@ export async function POST(request: NextRequest) {
 
         if (isYouTube) {
             console.log(`[URL] Processing YouTube host: ${host}`);
+            const videoId = extractYouTubeVideoId(safeUrl);
+
+            if (videoId) {
+                const transcript = await fetchYouTubeTranscriptText(videoId, budget.signal);
+                if (isProcessingAbort(undefined, budget.signal)) {
+                    throw new ProcessingTimeoutError();
+                }
+
+                if (transcript) {
+                    console.log(`[URL] YouTube transcript fetched (${transcript.segmentCount} segments); skipping audio download`);
+                    const summaryData = await generateSummary(transcript.text, 'transcript', budget.signal);
+                    if (isProcessingAbort(undefined, budget.signal)) {
+                        throw new ProcessingTimeoutError();
+                    }
+
+                    const processingTime = Date.now() - startTime;
+                    const dbEntry = {
+                        id: randomUUID(),
+                        userId: payload.userId,
+                        fileName: `YouTube Video (${videoId})`,
+                        fileType: 'video',
+                        fileSize: Buffer.byteLength(transcript.text, 'utf8'),
+                        summary: summaryData.summary,
+                        keyPoints: summaryData.keyPoints,
+                        chapters: summaryData.chapters,
+                        speakers: summaryData.speakers,
+                        createdAt: new Date().toISOString(),
+                        processingTime,
+                    };
+
+                    await saveSummary(dbEntry);
+                    return NextResponse.json({ success: true, summary: dbEntry });
+                }
+            }
+
             const outputBase = path.join(uploadsDir, fileId);
             let downloaded = false;
 
@@ -197,9 +249,9 @@ export async function POST(request: NextRequest) {
                     console.error('[URL] ytdl-core fallback failed:', ytdlError);
                     const msg = ytdlError?.message || '';
                     if (msg.includes('Sign in to confirm you’re not a bot') || msg.includes('bot')) {
-                        throw new Error('YouTube bot verification detected on server. Please upload the audio/video file directly via "Upload File", or add YOUTUBE_COOKIE to Vercel environment variables.');
+                        throw new YouTubeFallbackError('This YouTube video has no captions and requires verification to download audio. Please upload the audio or video file directly.');
                     }
-                    throw new Error(`Failed to download YouTube video: ${msg || 'Stream download failed'}`);
+                    throw new YouTubeFallbackError("This YouTube video has no captions and its audio couldn't be downloaded right now. Please upload the audio or video file directly.");
                 }
             }
 
@@ -213,6 +265,70 @@ export async function POST(request: NextRequest) {
                 }
 
                 const contentLengthHeader = response.headers.get('content-length');
+                const contentType = response.headers.get('content-type');
+                if (isHtmlContentType(contentType)) {
+                    if (contentLengthHeader) {
+                        const contentLength = Number(contentLengthHeader);
+                        if (!Number.isNaN(contentLength) && contentLength > MAX_HTML_BYTES) {
+                            await response.body?.cancel().catch(() => {});
+                            throw new Error(`Content-Length exceeds ${MAX_HTML_BYTES} bytes`);
+                        }
+                    }
+
+                    if (!response.body) throw new Error('Empty response body');
+
+                    const reader = response.body.getReader();
+                    const chunks: Buffer[] = [];
+                    let totalHtmlBytes = 0;
+
+                    while (true) {
+                        if (budget.signal.aborted) {
+                            await reader.cancel().catch(() => {});
+                            throw new ProcessingTimeoutError();
+                        }
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value) {
+                            totalHtmlBytes += value.byteLength;
+                            if (totalHtmlBytes > MAX_HTML_BYTES) {
+                                await reader.cancel().catch(() => {});
+                                throw new Error('Downloaded HTML exceeded 5MB limit');
+                            }
+                            chunks.push(Buffer.from(value));
+                        }
+                    }
+
+                    const html = Buffer.concat(chunks).toString('utf8');
+                    const article = extractArticleFromHtml(html, finalUrl);
+                    const articleInput = article.title
+                        ? `Title: ${article.title}${article.byline ? `\nBy: ${article.byline}` : ''}\n\n${article.textContent}`
+                        : article.textContent;
+
+                    const summaryData = await generateSummary(articleInput, 'document', budget.signal);
+                    if (isProcessingAbort(undefined, budget.signal)) {
+                        throw new ProcessingTimeoutError();
+                    }
+
+                    const processingTime = Date.now() - startTime;
+                    const articleName = (article.title || new URL(finalUrl).hostname).slice(0, 120);
+                    const dbEntry = {
+                        id: randomUUID(),
+                        userId: payload.userId,
+                        fileName: articleName,
+                        fileType: 'document',
+                        fileSize: totalHtmlBytes,
+                        summary: summaryData.summary,
+                        keyPoints: summaryData.keyPoints,
+                        chapters: summaryData.chapters,
+                        speakers: summaryData.speakers,
+                        createdAt: new Date().toISOString(),
+                        processingTime,
+                    };
+
+                    await saveSummary(dbEntry);
+                    return NextResponse.json({ success: true, summary: dbEntry });
+                }
+
                 if (contentLengthHeader) {
                     const contentLength = Number(contentLengthHeader);
                     if (!Number.isNaN(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
@@ -221,7 +337,6 @@ export async function POST(request: NextRequest) {
                     }
                 }
 
-                const contentType = response.headers.get('content-type');
                 if (contentType) mimeType = contentType;
 
                 const rawExt = path.extname(new URL(finalUrl).pathname).slice(0, 10);
@@ -340,10 +455,16 @@ export async function POST(request: NextRequest) {
             );
         }
         const msg = String(error?.message || '');
-        if (msg.includes('25MB limit') || msg.includes('Content-Length exceeds')) {
+        if (msg.includes('25MB limit') || msg.includes('5MB limit') || msg.includes('Content-Length exceeds')) {
             return NextResponse.json(
                 { success: false, error: 'The linked file is too large to process.' },
                 { status: 413 }
+            );
+        }
+        if (error instanceof ArticleExtractionError || error instanceof YouTubeFallbackError) {
+            return NextResponse.json(
+                { success: false, error: error.message },
+                { status: 422 }
             );
         }
         if (error instanceof DocumentExtractionError) {

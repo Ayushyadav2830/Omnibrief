@@ -155,6 +155,10 @@ describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
                                 'MID_DOC_MARKER_50_PERCENT approved $9.5M budget.',
                                 'END_DOC_MARKER_95_PERCENT confirmed for December 31, 2026.',
                                 'Standard warehouse inventory checks documented.',
+                                'Regional node uptime remained stable.',
+                                'Audit scope covered all production clusters.',
+                                'Compliance verification completed on schedule.',
+                                'Final board sign-off recorded.',
                             ],
                         }),
                     },
@@ -163,12 +167,62 @@ describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
         });
 
         const result = await generateSummary(longDoc, 'document');
-        expect(result.keyPoints).toHaveLength(3);
+        expect(result.keyPoints).toHaveLength(7);
         expect(mockCreate).toHaveBeenCalledTimes(1);
 
         const sentPrompt = mockCreate.mock.calls[0][0].messages[0].content as string;
         expect(sentPrompt).toContain('MID_DOC_MARKER_50_PERCENT');
         expect(sentPrompt).toContain('END_DOC_MARKER_95_PERCENT');
+    });
+
+    it('enforces spec.minKeyPoints for long/article documents: retries when below minimum and throws SummaryGenerationError if still below', async () => {
+        const longArticle = 'Detailed engineering reliability analysis covering distributed clusters, failover SLAs, and cost metrics. '.repeat(260);
+        expect(longArticle.length).toBeGreaterThan(20_000);
+
+        // First attempt returns only 3 keyPoints (below 7 minimum); retry returns 7 -> succeeds
+        mockCreate
+            .mockResolvedValueOnce({
+                choices: [
+                    {
+                        message: {
+                            content: JSON.stringify({
+                                summary: 'Long article summary.',
+                                keyPoints: ['Point 1', 'Point 2', 'Point 3'],
+                            }),
+                        },
+                    },
+                ],
+            })
+            .mockResolvedValueOnce({
+                choices: [
+                    {
+                        message: {
+                            content: JSON.stringify({
+                                summary: 'Long article summary.',
+                                keyPoints: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7'],
+                            }),
+                        },
+                    },
+                ],
+            });
+
+        const okResult = await generateSummary(longArticle, 'document');
+        expect(mockCreate).toHaveBeenCalledTimes(2);
+        expect(okResult.keyPoints).toHaveLength(7);
+        const retryPrompt = mockCreate.mock.calls[1][0].messages[0].content as string;
+        expect(retryPrompt).toContain('at least 7 and at most 10');
+
+        // Repeatedly below minimum -> throws SummaryGenerationError
+        vi.clearAllMocks();
+        mockCreate
+            .mockResolvedValueOnce({
+                choices: [{ message: { content: JSON.stringify({ summary: 'S', keyPoints: ['1', '2', '3'] }) } }],
+            })
+            .mockResolvedValueOnce({
+                choices: [{ message: { content: JSON.stringify({ summary: 'S', keyPoints: ['1', '2', '3', '4'] }) } }],
+            });
+
+        await expect(generateSummary(longArticle, 'document')).rejects.toThrow(SummaryGenerationError);
     });
 
     it('retries once with strict JSON-only instruction on invalid JSON and succeeds', async () => {
