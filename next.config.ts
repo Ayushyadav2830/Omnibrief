@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
             },
         ];
     },
-    serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg'],
+    serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg', 'pg'],
     experimental: {
         serverActions: {
             bodySizeLimit: '500mb',

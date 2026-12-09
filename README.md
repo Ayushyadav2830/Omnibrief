@@ -75,17 +75,28 @@ cp .env.local.example .env.local
 **Add your API Keys:**
 
 ```env
-# 1. Groq API Key (Required for Text/Llama)
+# 1. PostgreSQL Database (Required - e.g. Neon free tier pooled connection string)
+# Create a free project at https://neon.tech -> Connect -> Pooled connection
+# Add DATABASE_URL to .env.local and Vercel (Production, Preview, Development)
+DATABASE_URL=postgresql://user:password@ep-example-pooler.region.aws.neon.tech/neondb?sslmode=require
+
+# 2. Groq API Key (Required for Text/Llama)
 # Get it here: https://console.groq.com/keys
 GROQ_API_KEY=your_groq_api_key_here
 
-# 2. Google Gemini API Key (Recommended for Advanced Media Features)
+# 3. Google Gemini API Key (Recommended for Advanced Media Features)
 # Get it here: https://aistudio.google.com/app/apikey
 GOOGLE_AI_API_KEY=your_gemini_api_key_here
 
-# 3. Security (Generate a random string for sessions)
+# 4. Security (Generate a random string for sessions)
 JWT_SECRET=your_random_secret_string
 NEXT_PUBLIC_APP_URL=http://localhost:3000
+```
+
+Apply the PostgreSQL schema before starting the app:
+
+```bash
+npm run db:migrate
 ```
 
 ### 4️⃣ Run the Application
@@ -142,7 +153,7 @@ flowchart TD
     end
 
     subgraph Storage ["Persistence Layer"]
-        DB["Local JSON Database (users.json & summaries.json)"]
+        DB["PostgreSQL (Neon Serverless Postgres)"]
     end
 
     User --> UI

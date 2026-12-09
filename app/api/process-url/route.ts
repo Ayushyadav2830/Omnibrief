@@ -57,7 +57,7 @@ async function fetchWithValidatedRedirects(initialUrl: string): Promise<{ respon
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
     const ip = getClientIp(request);
-    const rateLimit = checkRateLimit(`process-url:${ip}`, { limit: 10, windowMs: 60 * 1000 });
+    const rateLimit = await checkRateLimit(`process-url:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
         return createRateLimitResponse(rateLimit.reset);
     }
