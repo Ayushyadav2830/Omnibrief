@@ -18,7 +18,7 @@ OmniBrief isn't just a summarizer; it's your personal AI research assistant. By 
 ### 🌟 Key Features
 
 #### 📂 **Multi-Format Intelligence**
-- **📄 Documents**: Support for PDF, DOCX, TXT, Markdown, JSON, and XML.
+- **📄 Documents**: Support for PDF, DOCX, PPTX, XLSX, ODT, ODS, ODP, RTF, EPUB, TXT, CSV, Markdown, HTML, JSON, and XML.
 - **🎥 Media**: Advanced analysis for Audio (MP3, WAV, M4A) and Video (MP4, MOV, AVI).
 - **🖼️ Images**: Extracts insights from charts, diagrams, screenshots, and handwritten notes.
 - **🔗 Web & YouTube**: Paste any valid YouTube URL for instant video analysis—no manual download required.
@@ -182,7 +182,7 @@ OmniBrief is built with a modern, scalable stack:
 - **Processing**:
   - `ffmpeg` / `fluent-ffmpeg`: Media compression & normalization
   - `yt-dlp`: Direct high-speed YouTube audio extraction
-  - `pdf-parse` / `mammoth`: Document text extraction
+  - `officeparser` & `html-to-text`: Document text extraction
 - **AI Layers**:
   - **Orchestration**: Custom fallback logic ensuring 99.9% reliability
   - **Models**: Llama 3.3 (Text), Whisper-v3 (Audio), Google Gemini 3.6 Flash (Multimodal & Vision AI)

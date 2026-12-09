@@ -8,34 +8,11 @@ import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import { createProcessingBudget, isProcessingAbort } from '@/lib/processing-budget';
+import { validateUploadFile } from '@/lib/upload-types';
+import { DocumentExtractionError } from '@/lib/document-processor';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
-
-const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_MIME_TYPES = new Set([
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-]);
-const ALLOWED_MIME_PREFIXES = ['text/', 'audio/', 'video/', 'image/'];
-const ALLOWED_EXTENSIONS = new Set([
-    'pdf', 'docx', 'txt', 'mp3', 'wav', 'm4a',
-    'mp4', 'mov', 'avi', 'png', 'jpg', 'jpeg', 'webp', 'heic',
-]);
-
-function isAllowedUploadFile(file: File): boolean {
-    const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    const hasAllowedExt = ALLOWED_EXTENSIONS.has(ext);
-    const mime = (file.type || '').toLowerCase();
-    const hasAllowedMime =
-        ALLOWED_MIME_TYPES.has(mime) ||
-        ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
-
-    if (mime && !hasAllowedMime) {
-        return false;
-    }
-    return hasAllowedExt || hasAllowedMime;
-}
 
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
@@ -64,25 +41,24 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: false, error: 'No file uploaded' }, { status: 400 });
         }
 
-        if (file.size > MAX_FILE_BYTES) {
+        const validation = validateUploadFile(file);
+        if (!validation.valid) {
             return NextResponse.json(
-                { success: false, error: 'File is too large. Maximum size is 4MB.' },
-                { status: 413 }
-            );
-        }
-
-        if (!isAllowedUploadFile(file)) {
-            return NextResponse.json(
-                { success: false, error: 'Unsupported file type.' },
-                { status: 400 }
+                { success: false, error: validation.error },
+                { status: validation.status }
             );
         }
 
         const bytes = await file.arrayBuffer();
-        if (bytes.byteLength > MAX_FILE_BYTES) {
+        const postReadValidation = validateUploadFile({
+            name: file.name,
+            size: bytes.byteLength,
+            type: file.type,
+        });
+        if (!postReadValidation.valid) {
             return NextResponse.json(
-                { success: false, error: 'File is too large. Maximum size is 4MB.' },
-                { status: 413 }
+                { success: false, error: postReadValidation.error },
+                { status: postReadValidation.status }
             );
         }
         const buffer = Buffer.from(bytes);
@@ -136,6 +112,13 @@ export async function POST(request: NextRequest) {
         if (filePath) await unlink(filePath).catch(() => { });
 
         console.error(`[upload][${requestId}] Error:`, error);
+        if (error instanceof DocumentExtractionError) {
+            const status = error.category === 'scanned-too-large' ? 413 : 400;
+            return NextResponse.json(
+                { success: false, error: error.message },
+                { status }
+            );
+        }
         if (isProcessingAbort(error, budget.signal)) {
             return NextResponse.json(
                 {

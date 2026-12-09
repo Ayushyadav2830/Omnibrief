@@ -2,6 +2,9 @@
   "name": "omnibrief",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -23,14 +26,11 @@
     "groq-sdk": "^0.37.0",
     "html-to-text": "^9.0.5",
     "jsonwebtoken": "^9.0.2",
-    "mammoth": "^1.8.0",
     "next": "15.5.29",
-    "pdf-lib": "^1.17.1",
-    "pdf-parse": "^1.1.1",
+    "officeparser": "8.9.0",
     "pg": "^8.23.1",
     "react": "19.0.0",
     "react-dom": "19.0.0",
-    "tesseract.js": "^7.0.0",
     "yt-dlp-exec": "^1.0.2",
     "zod": "^3.24.1"
   },
@@ -42,7 +42,6 @@
     "@types/html-to-text": "^9.0.4",
     "@types/jsonwebtoken": "^9.0.7",
     "@types/node": "22.10.5",
-    "@types/pdf-parse": "^1.1.5",
     "@types/pg": "^8.23.1",
     "@types/react": "19.0.6",
     "@types/react-dom": "19.0.2",

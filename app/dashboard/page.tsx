@@ -3,35 +3,16 @@
 import { useState, useEffect, useRef, useCallback, ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Summary } from '@/types';
-
-const MAX_FILE_MB = 4;
-const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
-const ALLOWED_EXTENSIONS = new Set([
-    '.pdf', '.docx', '.txt', '.mp3', '.wav', '.m4a',
-    '.mp4', '.mov', '.avi', '.png', '.jpg', '.jpeg', '.webp', '.heic',
-]);
-const ALLOWED_MIME_TYPES = new Set([
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-]);
-const ALLOWED_MIME_PREFIXES = ['text/', 'audio/', 'video/', 'image/'];
+import {
+    MAX_FILE_MB,
+    UPLOAD_ACCEPT_ATTR,
+    SUPPORTED_FORMATS_HINT,
+    validateUploadFile as validateSharedUploadFile,
+} from '@/lib/upload-types';
 
 function validateUploadFile(selected: File): string | null {
-    if (selected.size > MAX_FILE_BYTES) {
-        return `File is too large. Maximum size is ${MAX_FILE_MB}MB.`;
-    }
-    const dotIndex = selected.name.lastIndexOf('.');
-    const ext = dotIndex >= 0 ? selected.name.slice(dotIndex).toLowerCase() : '';
-    const mime = (selected.type || '').toLowerCase();
-    const hasAllowedExt = ALLOWED_EXTENSIONS.has(ext);
-    const hasAllowedMime =
-        ALLOWED_MIME_TYPES.has(mime) ||
-        ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
-
-    if (!hasAllowedExt || (mime && !hasAllowedMime)) {
-        return 'Unsupported file type. Please select a PDF, DOCX, TXT, audio, video, or image file.';
-    }
-    return null;
+    const result = validateSharedUploadFile(selected);
+    return result.valid ? null : result.error;
 }
 
 export default function DashboardPage() {
@@ -566,7 +547,7 @@ export default function DashboardPage() {
                                         ref={fileInputRef}
                                         type="file"
                                         onChange={handleFileChange}
-                                        accept=".pdf,.docx,.txt,.mp3,.wav,.m4a,.mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.heic"
+                                        accept={UPLOAD_ACCEPT_ATTR}
                                         style={{
                                             position: 'absolute',
                                             width: '1px',
@@ -603,7 +584,7 @@ export default function DashboardPage() {
                                         {file ? file.name : 'Click to upload or drag and drop'}
                                     </label>
                                     <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-                                        {file ? `${formatFileSize(file.size)} - Ready to analyze` : `Max size: ${MAX_FILE_MB}MB • PDF, DOCX, Video, Audio, Images`}
+                                        {file ? `${formatFileSize(file.size)} - Ready to analyze` : `Max size: ${MAX_FILE_MB}MB • ${SUPPORTED_FORMATS_HINT}`}
                                     </p>
                                 </div>
                             ) : (

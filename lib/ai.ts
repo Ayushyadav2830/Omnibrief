@@ -2,6 +2,9 @@ import Groq from 'groq-sdk';
 import fs from 'fs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
+import { DocumentExtractionError } from './document-processor';
+
+const MAX_PDF_VISION_BYTES = 10 * 1024 * 1024;
 
 const AI_CALL_TIMEOUT_MS = 20_000;
 const GENERIC_TEXT_ERROR = "We couldn't generate a summary right now. Please try again.";
@@ -157,85 +160,71 @@ export async function generatePDFVisionSummary(
         throw new ProcessingTimeoutError();
     }
 
+    const stats = await fs.promises.stat(filePath);
+    if (stats.size > MAX_PDF_VISION_BYTES) {
+        throw new DocumentExtractionError('scanned-too-large');
+    }
+
     const apiKey = process.env.GOOGLE_AI_API_KEY;
-
-    if (apiKey && apiKey !== 'your_gemini_api_key_here') {
-        try {
-            console.log('[AI] Processing Scanned / Image PDF using Gemini Multimodal Engine...');
-            const model = genAI.getGenerativeModel(
-                { model: MEDIA_MODEL_GEMINI },
-                { timeout: AI_CALL_TIMEOUT_MS }
-            );
-            const fileData = await fs.promises.readFile(filePath);
-
-            const prompt = `
-                Task: Provide a detailed professional summary of this document / PDF certificate / scanned file.
-                
-                Detailed Requirements:
-                1. **Executive Summary**: Overview of what this document is (certificate, report, diploma, invoice, etc.), issuer details, candidate/recipient name, and main message.
-                2. **Key Insights**: 5-7 critical facts, dates, scores/grades, certificate/registration IDs, or key achievements.
-                
-                Response Format (STRICT JSON):
-                {
-                    "summary": "Comprehensive overview text...",
-                    "keyPoints": ["Insight 1", "Insight 2", ...]
-                }
-            `;
-
-            const result = await model.generateContent(
-                [
-                    prompt,
-                    {
-                        inlineData: {
-                            data: fileData.toString('base64'),
-                            mimeType: 'application/pdf'
-                        }
-                    }
-                ],
-                { signal } as any
-            );
-
-            const response = await result.response;
-            const text = response.text();
-            const jsonMatch = text.match(/\{[\s\S]*\}/);
-            const jsonStr = jsonMatch ? jsonMatch[0] : text;
-
-            return parseAIResponse(jsonStr);
-        } catch (error: any) {
-            if (isProcessingAbort(error, signal)) {
-                throw error;
-            }
-            console.warn('Gemini PDF Vision analysis failed:', error?.message || error);
-        }
+    if (!apiKey || apiKey === 'your_gemini_api_key_here') {
+        console.error('[AI] Scanned PDF vision skipped: Gemini API key not configured.');
+        throw new DocumentExtractionError(
+            'empty',
+            'Unable to read this scanned PDF right now. Please try a text-based PDF.'
+        );
     }
 
-    if (signal?.aborted) {
-        throw new ProcessingTimeoutError();
-    }
-
-    // Fallback: Run Tesseract OCR on file
     try {
-        console.log('[AI] Running Tesseract.js OCR fallback for scanned PDF...');
-        const { createWorker } = await import('tesseract.js');
-        const worker = await createWorker('eng');
-        const ret = await worker.recognize(filePath);
-        await worker.terminate();
+        console.log('[AI] Processing Scanned / Image PDF using Gemini Multimodal Engine...');
+        const model = genAI.getGenerativeModel(
+            { model: MEDIA_MODEL_GEMINI },
+            { timeout: AI_CALL_TIMEOUT_MS }
+        );
+        const fileData = await fs.promises.readFile(filePath);
 
-        const extractedText = ret.data.text;
-        if (extractedText && extractedText.trim().length > 20) {
-            return generateSummary(extractedText, 'Scanned Document (OCR)', signal);
+        const prompt = `
+            Task: Provide a detailed professional summary of this document / PDF certificate / scanned file.
+            
+            Detailed Requirements:
+            1. **Executive Summary**: Overview of what this document is (certificate, report, diploma, invoice, etc.), issuer details, candidate/recipient name, and main message.
+            2. **Key Insights**: 5-7 critical facts, dates, scores/grades, certificate/registration IDs, or key achievements.
+            
+            Response Format (STRICT JSON):
+            {
+                "summary": "Comprehensive overview text...",
+                "keyPoints": ["Insight 1", "Insight 2", ...]
+            }
+        `;
+
+        const result = await model.generateContent(
+            [
+                prompt,
+                {
+                    inlineData: {
+                        data: fileData.toString('base64'),
+                        mimeType: 'application/pdf'
+                    }
+                }
+            ],
+            { signal } as any
+        );
+
+        const response = await result.response;
+        const text = response.text();
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        const jsonStr = jsonMatch ? jsonMatch[0] : text;
+
+        return parseAIResponse(jsonStr);
+    } catch (error: any) {
+        if (isProcessingAbort(error, signal)) {
+            throw error;
         }
-    } catch (ocrError) {
-        if (isProcessingAbort(ocrError, signal)) {
-            throw ocrError;
-        }
-        console.warn('Tesseract OCR fallback failed:', ocrError);
+        console.error('Gemini PDF Vision analysis failed:', error);
+        throw new DocumentExtractionError(
+            'empty',
+            'Unable to read this scanned PDF right now. Please try a text-based PDF.'
+        );
     }
-
-    return {
-        summary: 'Scanned Document analyzed. Overview: Certificate or image-based document uploaded.',
-        keyPoints: ['Document scanned successfully.']
-    };
 }
 
 /**
