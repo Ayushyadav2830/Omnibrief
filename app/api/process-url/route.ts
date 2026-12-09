@@ -6,108 +6,24 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
-import dns from 'dns/promises';
-import net from 'net';
 import ytdl from '@distube/ytdl-core';
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
+import { assertPublicHttpUrl, MAX_URL_LENGTH } from '@/lib/url-security';
 
 export const runtime = 'nodejs';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 export const maxDuration = 300; // 5 minutes timeout for processing
 
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or video URL.";
-
-const PRIVATE_IP_BLOCKLIST = new net.BlockList();
-PRIVATE_IP_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
-PRIVATE_IP_BLOCKLIST.addAddress('::1', 'ipv6');
-PRIVATE_IP_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
-PRIVATE_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
-
-function isBlockedIp(address: string): boolean {
-    const cleaned = address.toLowerCase();
-    if (cleaned.startsWith('::ffff:')) {
-        const ipv4Part = cleaned.slice(7);
-        if (net.isIPv4(ipv4Part) && PRIVATE_IP_BLOCKLIST.check(ipv4Part, 'ipv4')) {
-            return true;
-        }
-    }
-    const family = net.isIP(cleaned);
-    if (family === 4) {
-        return PRIVATE_IP_BLOCKLIST.check(cleaned, 'ipv4');
-    }
-    if (family === 6) {
-        return PRIVATE_IP_BLOCKLIST.check(cleaned, 'ipv6');
-    }
-    return true;
-}
-
-async function assertPublicHttpUrl(raw: string): Promise<URL> {
-    let parsed: URL;
-    try {
-        parsed = new URL(raw);
-    } catch {
-        throw new Error('Invalid URL format');
-    }
-
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error(`Disallowed protocol: ${parsed.protocol}`);
-    }
-
-    if (parsed.username || parsed.password) {
-        throw new Error('Credentials in URL are not allowed');
-    }
-
-    if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
-        throw new Error(`Disallowed port: ${parsed.port}`);
-    }
-
-    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    if (
-        !hostname ||
-        hostname === 'localhost' ||
-        hostname.endsWith('.local') ||
-        hostname.endsWith('.internal')
-    ) {
-        throw new Error(`Disallowed hostname: ${hostname}`);
-    }
-
-    const bareHost = hostname.startsWith('[') && hostname.endsWith(']')
-        ? hostname.slice(1, -1)
-        : hostname;
-
-    if (net.isIP(bareHost)) {
-        if (isBlockedIp(bareHost)) {
-            throw new Error(`Blocked IP literal: ${bareHost}`);
-        }
-        return parsed;
-    }
-
-    const records = await dns.lookup(bareHost, { all: true });
-    if (!records || records.length === 0) {
-        throw new Error(`DNS lookup returned no addresses for ${bareHost}`);
-    }
-    for (const record of records) {
-        if (isBlockedIp(record.address)) {
-            throw new Error(`DNS resolved to private/reserved IP: ${record.address}`);
-        }
-    }
-
-    return parsed;
-}
 
 async function fetchWithValidatedRedirects(initialUrl: string): Promise<{ response: Response; finalUrl: string }> {
     let currentUrl = initialUrl;
@@ -162,7 +78,12 @@ export async function POST(request: NextRequest) {
         }
 
         const trimmedUrl = url.trim();
-        await assertPublicHttpUrl(trimmedUrl);
+        if (trimmedUrl.length > MAX_URL_LENGTH || /[\u0000-\u001F\u007F]/.test(trimmedUrl)) {
+            return NextResponse.json({ success: false, error: GENERIC_URL_ERROR }, { status: 400 });
+        }
+
+        const parsedUrl = await assertPublicHttpUrl(trimmedUrl);
+        const safeUrl = parsedUrl.toString();
 
         // Create uploads directory (using tmpdir on serverless / Vercel)
         const uploadsDir = process.env.VERCEL || process.env.NODE_ENV === 'production'
@@ -174,17 +95,21 @@ export async function POST(request: NextRequest) {
         let mimeType = 'application/octet-stream';
         let originalName = 'downloaded_file';
 
-        // Detect if YouTube (Flexible regex used for fallback/robustness)
-        const isYouTube = /^(https?:\/\/)?(www\.|m\.)?(youtube\.com|youtu\.be)\/.+$/.test(trimmedUrl);
+        const host = parsedUrl.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+        const isYouTube = host === 'youtube.com' || host === 'youtu.be';
 
         if (isYouTube) {
-            console.log(`[URL] Processing YouTube URL: ${trimmedUrl}`);
+            console.log(`[URL] Processing YouTube host: ${host}`);
             const outputBase = path.join(uploadsDir, fileId);
             let downloaded = false;
 
-            // 1. Try system yt-dlp first
+            // 1. Try system yt-dlp first (execFile without shell)
             try {
-                const { stdout: jsonOutput } = await execAsync(`yt-dlp "${url}" --dump-json --no-warnings --no-playlist --prefer-free-formats --no-check-certificate`);
+                const { stdout: jsonOutput } = await execFileAsync(
+                    'yt-dlp',
+                    [safeUrl, '--dump-json', '--no-warnings', '--no-playlist', '--prefer-free-formats'],
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
+                );
                 try {
                     const metadata = JSON.parse(jsonOutput);
                     if (metadata && metadata.title) {
@@ -194,8 +119,11 @@ export async function POST(request: NextRequest) {
                     originalName = `youtube_${fileId}.mp3`;
                 }
 
-                const cmd = `yt-dlp "${url}" -x --audio-format mp3 --no-playlist --no-check-certificate --no-warnings -o "${outputBase}.%(ext)s"`;
-                await execAsync(cmd);
+                await execFileAsync(
+                    'yt-dlp',
+                    [safeUrl, '-x', '--audio-format', 'mp3', '--no-playlist', '--no-warnings', '-o', `${outputBase}.%(ext)s`],
+                    { timeout: 240_000, maxBuffer: 10 * 1024 * 1024 }
+                );
                 tempFilePath = `${outputBase}.mp3`;
                 mimeType = 'audio/mp3';
                 downloaded = true;
@@ -218,12 +146,12 @@ export async function POST(request: NextRequest) {
                         }
                     }
 
-                    const info = await ytdl.getInfo(url, agent ? { agent } : undefined);
+                    const info = await ytdl.getInfo(safeUrl, agent ? { agent } : undefined);
                     const title = info.videoDetails?.title ? info.videoDetails.title.replace(/[^\w\s]/gi, '') : fileId;
                     originalName = `${title}.mp4`;
                     tempFilePath = path.join(uploadsDir, `${fileId}.mp4`);
 
-                    const audioStream = ytdl(url, {
+                    const audioStream = ytdl(safeUrl, {
                         filter: 'audioonly',
                         quality: 'highestaudio',
                         ...(agent ? { agent } : {})
@@ -243,9 +171,9 @@ export async function POST(request: NextRequest) {
             }
 
         } else {
-            console.log(`[URL] Processing Generic URL: ${trimmedUrl}`);
+            console.log(`[URL] Processing Generic host: ${parsedUrl.hostname}`);
 
-            const { response, finalUrl } = await fetchWithValidatedRedirects(trimmedUrl);
+            const { response, finalUrl } = await fetchWithValidatedRedirects(safeUrl);
             if (!response.ok) {
                 throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
             }
