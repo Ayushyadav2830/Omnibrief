@@ -14,25 +14,35 @@ import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import { assertPublicHttpUrl, MAX_URL_LENGTH } from '@/lib/url-security';
+import {
+    createProcessingBudget,
+    isProcessingAbort,
+    combineAbortSignals,
+    ProcessingTimeoutError,
+} from '@/lib/processing-budget';
 
 export const runtime = 'nodejs';
 
 const execFileAsync = promisify(execFile);
-export const maxDuration = 300; // 5 minutes timeout for processing
+export const maxDuration = 60;
 
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or video URL.";
 
-async function fetchWithValidatedRedirects(initialUrl: string): Promise<{ response: Response; finalUrl: string }> {
+async function fetchWithValidatedRedirects(
+    initialUrl: string,
+    budgetSignal?: AbortSignal
+): Promise<{ response: Response; finalUrl: string }> {
     let currentUrl = initialUrl;
 
     for (let i = 0; i <= MAX_REDIRECTS; i++) {
         await assertPublicHttpUrl(currentUrl);
+        const signal = combineAbortSignals(AbortSignal.timeout(FETCH_TIMEOUT_MS), budgetSignal);
         const response = await fetch(currentUrl, {
             redirect: 'manual',
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+            signal,
         });
 
         if (response.status >= 300 && response.status < 400) {
@@ -56,9 +66,11 @@ async function fetchWithValidatedRedirects(initialUrl: string): Promise<{ respon
 
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
+    const budget = createProcessingBudget();
     const ip = getClientIp(request);
     const rateLimit = await checkRateLimit(`process-url:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
+        budget.clear();
         return createRateLimitResponse(rateLimit.reset);
     }
 
@@ -108,7 +120,7 @@ export async function POST(request: NextRequest) {
                 const { stdout: jsonOutput } = await execFileAsync(
                     'yt-dlp',
                     [safeUrl, '--dump-json', '--no-warnings', '--no-playlist', '--prefer-free-formats'],
-                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024, signal: budget.signal }
                 );
                 try {
                     const metadata = JSON.parse(jsonOutput);
@@ -122,12 +134,15 @@ export async function POST(request: NextRequest) {
                 await execFileAsync(
                     'yt-dlp',
                     [safeUrl, '-x', '--audio-format', 'mp3', '--no-playlist', '--no-warnings', '-o', `${outputBase}.%(ext)s`],
-                    { timeout: 240_000, maxBuffer: 10 * 1024 * 1024 }
+                    { timeout: 240_000, maxBuffer: 10 * 1024 * 1024, signal: budget.signal }
                 );
                 tempFilePath = `${outputBase}.mp3`;
                 mimeType = 'audio/mp3';
                 downloaded = true;
             } catch (ytDlpError: any) {
+                if (isProcessingAbort(ytDlpError, budget.signal)) {
+                    throw ytDlpError;
+                }
                 console.warn('[URL] System yt-dlp unavailable/failed, using ytdl-core fallback:', ytDlpError?.message);
             }
 
@@ -157,7 +172,7 @@ export async function POST(request: NextRequest) {
                         ...(agent ? { agent } : {})
                     });
                     const fileStream = createWriteStream(tempFilePath);
-                    await pipeline(audioStream, fileStream);
+                    await pipeline(audioStream, fileStream, { signal: budget.signal });
                     mimeType = 'audio/mp4';
                     downloaded = true;
                 } catch (ytdlError: any) {
@@ -173,7 +188,7 @@ export async function POST(request: NextRequest) {
         } else {
             console.log(`[URL] Processing Generic host: ${parsedUrl.hostname}`);
 
-            const { response, finalUrl } = await fetchWithValidatedRedirects(safeUrl);
+            const { response, finalUrl } = await fetchWithValidatedRedirects(safeUrl, budget.signal);
             if (!response.ok) {
                 throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
             }
@@ -208,6 +223,10 @@ export async function POST(request: NextRequest) {
 
             try {
                 while (true) {
+                    if (budget.signal.aborted) {
+                        await reader.cancel().catch(() => {});
+                        throw new ProcessingTimeoutError();
+                    }
                     const { done, value } = await reader.read();
                     if (done) break;
                     if (value) {
@@ -243,8 +262,15 @@ export async function POST(request: NextRequest) {
                 throw new Error('Downloaded file is empty');
             }
 
+            if (isProcessingAbort(undefined, budget.signal)) {
+                throw new ProcessingTimeoutError();
+            }
+
             // Process with AI logic
-            const summaryData = await processFileWithAI(tempFilePath, mimeType, stats.size, uploadsDir);
+            const summaryData = await processFileWithAI(tempFilePath, mimeType, stats.size, uploadsDir, budget.signal);
+            if (isProcessingAbort(undefined, budget.signal)) {
+                throw new ProcessingTimeoutError();
+            }
 
             const processingTime = Date.now() - startTime;
 
@@ -279,6 +305,18 @@ export async function POST(request: NextRequest) {
 
     } catch (error: any) {
         console.error(`[process-url][${requestId}] Error:`, error);
+        if (isProcessingAbort(error, budget.signal)) {
+            return NextResponse.json(
+                {
+                    success: false,
+                    error: 'This file is taking too long to process. Please try a smaller or shorter file.',
+                },
+                {
+                    status: 504,
+                    headers: { 'Cache-Control': 'private, no-store' },
+                }
+            );
+        }
         const msg = String(error?.message || '');
         if (msg.includes('25MB limit') || msg.includes('Content-Length exceeds')) {
             return NextResponse.json(
@@ -291,6 +329,7 @@ export async function POST(request: NextRequest) {
             { status: 400 }
         );
     } finally {
+        budget.clear();
         if (tempFilePath) await unlink(tempFilePath).catch(() => { });
     }
 }

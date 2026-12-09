@@ -30,11 +30,6 @@ const nextConfig: NextConfig = {
         ];
     },
     serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg', 'pg'],
-    experimental: {
-        serverActions: {
-            bodySizeLimit: '500mb',
-        },
-    },
     webpack: (config, { isServer }) => {
         if (!isServer) {
             config.resolve.fallback = {
