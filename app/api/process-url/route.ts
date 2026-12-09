@@ -12,7 +12,7 @@ import ytdl from '@distube/ytdl-core';
 import { fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse } from 'undici';
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
-import { processFileWithAI } from '@/lib/file-processing';
+import { processFileWithAI, MediaProcessingError } from '@/lib/file-processing';
 import { DocumentExtractionError } from '@/lib/document-processor';
 import { generateSummary, SummaryGenerationError } from '@/lib/ai';
 import {
@@ -37,13 +37,18 @@ import {
     createProcessingBudget,
     isProcessingAbort,
     combineAbortSignals,
+    MEDIA_PROCESSING_BUDGET_MS,
     ProcessingTimeoutError,
 } from '@/lib/processing-budget';
 
 export const runtime = 'nodejs';
 
 const execFileAsync = promisify(execFile);
-export const maxDuration = 60;
+export const maxDuration = 300;
+
+const MEDIA_EXTENSIONS = new Set([
+    '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.webm', '.mp4', '.mov', '.avi', '.mkv',
+]);
 
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 20_000;
@@ -102,7 +107,7 @@ async function fetchWithValidatedRedirects(
 
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
-    const budget = createProcessingBudget();
+    let budget = createProcessingBudget();
     const ip = getClientIp(request);
     const rateLimit = await checkRateLimit(`process-url:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
@@ -148,6 +153,8 @@ export async function POST(request: NextRequest) {
 
         if (isYouTube) {
             console.log(`[URL] Processing YouTube host: ${host}`);
+            budget.clear();
+            budget = createProcessingBudget(MEDIA_PROCESSING_BUDGET_MS);
             const videoId = extractYouTubeVideoId(safeUrl);
             let transcriptFailure: YouTubeTranscriptFailureReason = 'unavailable';
 
@@ -368,6 +375,16 @@ export async function POST(request: NextRequest) {
 
                 const rawExt = path.extname(new URL(finalUrl).pathname).slice(0, 10);
                 const ext = /^[.a-zA-Z0-9_-]+$/.test(rawExt) ? rawExt : '';
+                const normalizedCt = (contentType || '').split(';')[0].trim().toLowerCase();
+                if (
+                    normalizedCt.startsWith('audio/') ||
+                    normalizedCt.startsWith('video/') ||
+                    MEDIA_EXTENSIONS.has(ext.toLowerCase())
+                ) {
+                    budget.clear();
+                    budget = createProcessingBudget(MEDIA_PROCESSING_BUDGET_MS);
+                }
+
                 tempFilePath = path.join(uploadsDir, `${randomUUID()}${ext}`);
                 if (!tempFilePath.startsWith(uploadsDir + path.sep)) {
                     throw new Error('Bad path');
@@ -486,6 +503,12 @@ export async function POST(request: NextRequest) {
             return NextResponse.json(
                 { success: false, error: 'The linked file is too large to process.' },
                 { status: 413 }
+            );
+        }
+        if (error instanceof MediaProcessingError) {
+            return NextResponse.json(
+                { success: false, error: error.message },
+                { status: error.status }
             );
         }
         if (error instanceof ArticleExtractionError || error instanceof YouTubeFallbackError) {

@@ -1,4 +1,5 @@
 export const PROCESSING_BUDGET_MS = 50_000;
+export const MEDIA_PROCESSING_BUDGET_MS = 240_000;
 
 export class ProcessingTimeoutError extends Error {
     constructor(message = 'Processing budget exceeded') {

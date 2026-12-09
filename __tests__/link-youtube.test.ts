@@ -56,9 +56,13 @@ vi.mock('@/lib/ai', async (importOriginal) => {
     };
 });
 
-vi.mock('@/lib/file-processing', () => ({
-    processFileWithAI: mockProcessFileWithAI,
-}));
+vi.mock('@/lib/file-processing', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../lib/file-processing')>();
+    return {
+        ...actual,
+        processFileWithAI: mockProcessFileWithAI,
+    };
+});
 
 vi.mock('@/lib/youtube-transcript', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../lib/youtube-transcript')>();

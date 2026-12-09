@@ -48,7 +48,7 @@ const TEXT_MODELS = [
 // Groq has no active vision models — image analysis uses Gemini only
 const VISION_MODELS_GROQ: string[] = [];
 
-const AUDIO_MODEL_GROQ = 'whisper-large-v3';
+const AUDIO_MODEL_GROQ = 'whisper-large-v3-turbo';
 const MEDIA_MODEL_GEMINI = 'gemini-3.6-flash'; // primary active model for text, images, docs, and media
 
 export interface AISummaryResult {
@@ -366,6 +366,12 @@ export async function generateMediaSummary(
     }
 
     try {
+        const stats = await fs.promises.stat(filePath);
+        if (stats.size > 12 * 1024 * 1024) {
+            console.log('[AI] Media >12MB; skipping Gemini inline and routing directly to Whisper.');
+            return generateGroqMediaSummary(filePath, signal);
+        }
+
         const model = genAI.getGenerativeModel(
             { model: MEDIA_MODEL_GEMINI },
             { timeout: AI_CALL_TIMEOUT_MS }
@@ -422,7 +428,7 @@ export async function generateMediaSummary(
     }
 }
 
-async function generateGroqMediaSummary(
+export async function generateGroqMediaSummary(
     filePath: string,
     signal?: AbortSignal
 ): Promise<AISummaryResult> {
@@ -438,27 +444,26 @@ async function generateGroqMediaSummary(
                 response_format: 'json',
                 temperature: 0.0
             },
-            { signal }
+            { signal, timeout: 240_000 }
         );
 
-        const transcript = translation.text;
+        const transcript = translation.text?.trim() || '';
+        console.log(`[AI] Groq ${AUDIO_MODEL_GROQ} transcribed ${transcript.length} chars`);
 
-        const summaryPrompt = `Task: Analyze media transcript. Output JSON with summary and keyPoints.
-        
-        Transcript: ${transcript.substring(0, 15000)}`;
+        if (!transcript) {
+            throw new SummaryGenerationError(GENERIC_MEDIA_ERROR);
+        }
 
-        const text = await createGroqChatCompletion(summaryPrompt, true, signal);
-        return parseAIResponse(text);
+        return await generateSummary(transcript, 'transcript', signal);
     } catch (error: any) {
         if (isProcessingAbort(error, signal)) {
             throw error;
         }
+        if (error instanceof SummaryGenerationError) {
+            throw error;
+        }
         console.error('Groq media analysis failed:', error);
-
-        return {
-            summary: GENERIC_MEDIA_ERROR,
-            keyPoints: []
-        };
+        throw new SummaryGenerationError(GENERIC_MEDIA_ERROR);
     }
 }
 

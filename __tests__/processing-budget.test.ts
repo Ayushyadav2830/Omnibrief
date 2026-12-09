@@ -1,12 +1,19 @@
 import { describe, it, expect } from 'vitest';
 import {
     ProcessingTimeoutError,
+    PROCESSING_BUDGET_MS,
+    MEDIA_PROCESSING_BUDGET_MS,
     createProcessingBudget,
     isProcessingAbort,
     combineAbortSignals,
 } from '../lib/processing-budget';
 
 describe('processing-budget', () => {
+    it('exposes 50s default and 240s media processing budgets', () => {
+        expect(PROCESSING_BUDGET_MS).toBe(50_000);
+        expect(MEDIA_PROCESSING_BUDGET_MS).toBe(240_000);
+    });
+
     it('returns false for provider-style AbortError when budget signal is still live', () => {
         const controller = new AbortController();
         const providerTimeout = new DOMException('aborted', 'AbortError');

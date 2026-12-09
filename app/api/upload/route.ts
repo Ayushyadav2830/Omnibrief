@@ -5,19 +5,27 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
-import { processFileWithAI } from '@/lib/file-processing';
+import { processFileWithAI, MediaProcessingError } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
-import { createProcessingBudget, isProcessingAbort } from '@/lib/processing-budget';
+import {
+    createProcessingBudget,
+    isProcessingAbort,
+    MEDIA_PROCESSING_BUDGET_MS,
+} from '@/lib/processing-budget';
 import { validateUploadFile } from '@/lib/upload-types';
 import { DocumentExtractionError } from '@/lib/document-processor';
 import { SummaryGenerationError } from '@/lib/ai';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 300;
+
+const MEDIA_EXTENSIONS = new Set([
+    'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'webm', 'mp4', 'mov', 'avi', 'mkv',
+]);
 
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
-    const budget = createProcessingBudget();
+    let budget = createProcessingBudget();
     const ip = getClientIp(request);
     const rateLimit = await checkRateLimit(`upload:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
@@ -62,6 +70,17 @@ export async function POST(request: NextRequest) {
                 { status: postReadValidation.status }
             );
         }
+        const normalizedType = (file.type || '').split(';')[0].trim().toLowerCase();
+        const fileExt = file.name.split('.').pop()?.toLowerCase() || '';
+        if (
+            normalizedType.startsWith('audio/') ||
+            normalizedType.startsWith('video/') ||
+            MEDIA_EXTENSIONS.has(fileExt)
+        ) {
+            budget.clear();
+            budget = createProcessingBudget(MEDIA_PROCESSING_BUDGET_MS);
+        }
+
         const buffer = Buffer.from(bytes);
 
         // Create uploads directory (using tmpdir on serverless / Vercel)
@@ -113,6 +132,12 @@ export async function POST(request: NextRequest) {
         if (filePath) await unlink(filePath).catch(() => { });
 
         console.error(`[upload][${requestId}] Error:`, error);
+        if (error instanceof MediaProcessingError) {
+            return NextResponse.json(
+                { success: false, error: error.message },
+                { status: error.status }
+            );
+        }
         if (error instanceof DocumentExtractionError) {
             const status = error.category === 'scanned-too-large' ? 413 : 400;
             return NextResponse.json(
