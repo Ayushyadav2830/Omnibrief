@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import net from 'net';
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from './db';
 
@@ -84,15 +85,39 @@ export async function refundRateLimit(identifier: string): Promise<void> {
     );
 }
 
+function normalizeIpCandidate(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 64) {
+        return null;
+    }
+
+    let candidate = trimmed;
+    if (candidate.toLowerCase().startsWith('::ffff:')) {
+        const mapped = candidate.slice(7);
+        if (net.isIPv4(mapped)) {
+            candidate = mapped;
+        }
+    }
+
+    return net.isIP(candidate) ? candidate : null;
+}
+
 export function getClientIp(request: NextRequest | Request): string {
+    // Vercel overwrites client-supplied XFF; this validation is defense in depth.
     const xff = request.headers.get('x-forwarded-for');
     if (xff) {
-        return xff.split(',')[0].trim();
+        for (const entry of xff.split(',')) {
+            const valid = normalizeIpCandidate(entry);
+            if (valid) return valid;
+        }
     }
+
     const realIp = request.headers.get('x-real-ip');
     if (realIp) {
-        return realIp.trim();
+        const valid = normalizeIpCandidate(realIp);
+        if (valid) return valid;
     }
+
     return '127.0.0.1';
 }
 

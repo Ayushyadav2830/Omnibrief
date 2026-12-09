@@ -28,7 +28,7 @@ OmniBrief isn't just a summarizer; it's your personal AI research assistant. By 
 - **Groq (Llama 3.3 & Whisper-v3)**: Delivers lightning-fast text summaries and robust fallback transcription.
 
 #### 🛠️ **Smart Processing Pipeline**
-- **Auto-Optimization**: Automatically cleans, normalizes, and compresses audio to handle large files (up to ~90 mins) without quality loss.
+- **Auto-Optimization**: Automatically cleans, normalizes, and compresses audio within the ~50s server processing budget (Vercel Hobby functions are capped at 60s).
 - **Robust Fallbacks**: Intelligent routing ensures your task completes even if primary AI services are busy.
 
 #### 💎 **Premium Experience**
@@ -193,8 +193,8 @@ OmniBrief is built with a modern, scalable stack:
 ## 🔒 Limitations
 
 To ensure smooth performance during the demo/beta:
-- **Max File Size**: ~500MB (files are auto-compressed internally).
-- **Audio Duration**: Up to approx. 90 minutes per file.
+- **Max Upload Size**: 4MB hard upload limit (aligned with Vercel Hobby request limits).
+- **Processing Budget**: Processing must finish within the ~50s server budget (Vercel Hobby functions are capped at 60s).
 - **YouTube**: Supports public, non-age-restricted videos only.
 
 ---
