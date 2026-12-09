@@ -40,9 +40,7 @@ next-env.d.ts
 /public/uploads
 
 # database
-# (users.json tracked for serverless baseline)
-data/summaries.json
-data/login-attempts.json
+/data/
 
 # temporary & media files
 /tmp
