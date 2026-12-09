@@ -1,63 +1,112 @@
-import pdf from 'pdf-parse';
-import mammoth from 'mammoth';
 import fs from 'fs/promises';
 import { convert } from 'html-to-text';
+import { OfficeParser, OfficeErrorType, type SupportedFileType } from 'officeparser';
+import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 
-import { PDFDocument } from 'pdf-lib';
+export type DocumentExtractionCategory =
+    | 'unsupported'
+    | 'corrupt'
+    | 'password-protected'
+    | 'empty'
+    | 'scanned-too-large';
 
-export async function extractTextFromPDF(filePath: string): Promise<string> {
-    try {
-        const dataBuffer = await fs.readFile(filePath);
-        const data = await pdf(dataBuffer);
-        return data.text;
-    } catch (error) {
-        console.error('Error extracting PDF text:', error);
-        throw new Error('Failed to extract text from PDF');
+const DEFAULT_CATEGORY_MESSAGES: Record<DocumentExtractionCategory, string> = {
+    unsupported: 'This document format is not supported.',
+    corrupt: 'This document appears to be corrupted or unreadable.',
+    'password-protected': 'Password-protected documents are not supported.',
+    empty: 'This document appears to be empty or contains no readable text.',
+    'scanned-too-large': 'This scanned PDF is too large to analyze. Maximum size is 10MB.',
+};
+
+export class DocumentExtractionError extends Error {
+    readonly category: DocumentExtractionCategory;
+
+    constructor(category: DocumentExtractionCategory, message?: string) {
+        super(message || DEFAULT_CATEGORY_MESSAGES[category]);
+        this.name = 'DocumentExtractionError';
+        this.category = category;
     }
 }
 
-export async function extractImagesFromPDF(filePath: string): Promise<string[]> {
-    try {
-        const dataBuffer = await fs.readFile(filePath);
-        const pdfDoc = await PDFDocument.load(dataBuffer);
-        const pages = pdfDoc.getPages();
-        const images: string[] = [];
-
-        // Limit to first 3 pages to avoid overload
-        for (let i = 0; i < Math.min(pages.length, 3); i++) {
-            const page = pages[i];
-
-            // Note: This logic extracts embedded images. 
-            // scanned PDFs are usually 1 big image per page.
-            // Note: pdf-lib doesn't easily export "Page as Image", but can extract embedded objects.
-            // This is a "Best Effort" attempt for Scanned Docs.
-
-            // Since pure extraction is complex in pdf-lib without unzipping streams manually,
-            // We will return specific error signal if text is empty, relying on the user to convert.
-            // However, we are adding CSV/JSON support here.
-        }
-        return images;
-    } catch (e) {
-        return [];
-    }
+export interface DocumentExtractionResult {
+    text: string;
+    metadata: {
+        format: string;
+        extractor: 'officeparser' | 'text' | 'html-to-text';
+        pageCount?: number;
+        title?: string;
+        author?: string;
+        charCount: number;
+    };
 }
 
-export async function extractTextFromDOCX(filePath: string): Promise<string> {
-    try {
-        const result = await mammoth.extractRawText({ path: filePath });
-        return result.value;
-    } catch (error) {
-        console.error('Error extracting DOCX text:', error);
-        throw new Error('Failed to extract text from DOCX');
+const OFFICE_EXTENSIONS = new Set([
+    'pdf',
+    'docx',
+    'pptx',
+    'xlsx',
+    'odt',
+    'ods',
+    'odp',
+    'rtf',
+    'epub',
+]);
+
+const TEXT_EXTENSIONS = new Set(['txt', 'csv', 'md', 'json', 'xml']);
+const HTML_EXTENSIONS = new Set(['html', 'htm']);
+
+function classifyOfficeParserError(error: unknown, signal?: AbortSignal): DocumentExtractionError {
+    if (isProcessingAbort(error, signal)) {
+        throw new ProcessingTimeoutError();
     }
+
+    const officeIssue = (error as { officeIssue?: { code?: string } } | null)?.officeIssue;
+    const directError = error as { code?: string; type?: string } | null;
+    const code = officeIssue?.code || directError?.code || directError?.type;
+
+    if (
+        code === OfficeErrorType.PASSWORD_REQUIRED ||
+        code === OfficeErrorType.PASSWORD_INCORRECT ||
+        code === OfficeErrorType.DOCUMENT_DECRYPTION_FAILED
+    ) {
+        return new DocumentExtractionError('password-protected');
+    }
+
+    if (
+        code === OfficeErrorType.EXTENSION_UNSUPPORTED ||
+        code === OfficeErrorType.FORMAT_UNSUPPORTED
+    ) {
+        return new DocumentExtractionError('unsupported');
+    }
+
+    if (
+        code === OfficeErrorType.FILE_CORRUPTED ||
+        code === OfficeErrorType.ZIP_NO_ENTRIES_FOUND ||
+        code === OfficeErrorType.ZIP_TRUNCATED ||
+        code === OfficeErrorType.REQUIRED_PART_MISSING ||
+        code === OfficeErrorType.XML_ELEMENT_LIMIT_EXCEEDED ||
+        code === OfficeErrorType.ZIP_ENTRY_COUNT_LIMIT_EXCEEDED ||
+        code === OfficeErrorType.ZIP_SIZE_LIMIT_EXCEEDED
+    ) {
+        return new DocumentExtractionError('corrupt');
+    }
+
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (msg.includes('password') || msg.includes('encrypt')) {
+        return new DocumentExtractionError('password-protected');
+    }
+    if (msg.includes('unsupported')) {
+        return new DocumentExtractionError('unsupported');
+    }
+    return new DocumentExtractionError('corrupt');
 }
 
 export async function extractTextFromTXT(filePath: string): Promise<string> {
     try {
         return await fs.readFile(filePath, 'utf-8');
     } catch (error) {
-        console.error('Error reading TXT file:', error);
-        throw new Error('Failed to read text file');
+        console.error('Error reading text file:', error);
+        throw new DocumentExtractionError('corrupt');
     }
 }
 
@@ -67,55 +116,112 @@ export async function extractTextFromHTML(filePath: string): Promise<string> {
         return convert(html, { wordwrap: 130 });
     } catch (error) {
         console.error('Error reading HTML file:', error);
-        throw new Error('Failed to extract text from HTML');
+        throw new DocumentExtractionError('corrupt');
     }
 }
 
-export async function extractTextFromDocument(filePath: string, mimeType: string): Promise<string> {
+export async function extractWithOfficeParser(
+    filePath: string,
+    format: SupportedFileType,
+    signal?: AbortSignal
+): Promise<DocumentExtractionResult> {
+    if (isProcessingAbort(undefined, signal)) {
+        throw new ProcessingTimeoutError();
+    }
+
+    try {
+        const ast = await OfficeParser.parseOffice(filePath, {
+            extractAttachments: false,
+            ocr: false,
+            includeRawContent: false,
+            fileType: format,
+            ...(signal ? { abortSignal: signal } : {}),
+        });
+
+        if (isProcessingAbort(undefined, signal)) {
+            throw new ProcessingTimeoutError();
+        }
+
+        const textResult = await ast.to('text', {
+            textConfig: { preserveLayout: false },
+            ...(signal ? { abortSignal: signal } : {}),
+        });
+        const text = typeof textResult?.value === 'string' ? textResult.value : '';
+        const meta = ast.metadata as { pages?: number; title?: string; author?: string } | undefined;
+
+        return {
+            text,
+            metadata: {
+                format,
+                extractor: 'officeparser',
+                pageCount: typeof meta?.pages === 'number' ? meta.pages : undefined,
+                title: typeof meta?.title === 'string' ? meta.title : undefined,
+                author: typeof meta?.author === 'string' ? meta.author : undefined,
+                charCount: text.trim().length,
+            },
+        };
+    } catch (error) {
+        if (isProcessingAbort(error, signal)) {
+            throw new ProcessingTimeoutError();
+        }
+        console.error(`[Extractor] officeparser failed for ${format}:`, error);
+        throw classifyOfficeParserError(error, signal);
+    }
+}
+
+export async function extractDocument(
+    filePath: string,
+    mimeType: string,
+    signal?: AbortSignal
+): Promise<DocumentExtractionResult> {
     const type = mimeType.split(';')[0].trim().toLowerCase();
     const ext = filePath.split('.').pop()?.toLowerCase() || '';
 
-    if (type === 'application/pdf' || ext === 'pdf') {
-        return extractTextFromPDF(filePath);
-    } else if (
-        type.includes('wordprocessingml') ||
-        type.includes('msword') ||
-        type.includes('officedocument') ||
-        ext === 'docx' ||
-        ext === 'doc'
-    ) {
-        return extractTextFromDOCX(filePath);
-    } else if (
+    if (OFFICE_EXTENSIONS.has(ext) || type === 'application/pdf') {
+        const format = (OFFICE_EXTENSIONS.has(ext) ? ext : 'pdf') as SupportedFileType;
+        return extractWithOfficeParser(filePath, format, signal);
+    }
+
+    if (HTML_EXTENSIONS.has(ext) || type === 'text/html' || type === 'application/xhtml+xml') {
+        const text = await extractTextFromHTML(filePath);
+        return {
+            text,
+            metadata: {
+                format: ext || 'html',
+                extractor: 'html-to-text',
+                charCount: text.trim().length,
+            },
+        };
+    }
+
+    if (
+        TEXT_EXTENSIONS.has(ext) ||
         type === 'text/plain' ||
         type === 'text/csv' ||
-        type === 'application/json' ||
         type === 'text/markdown' ||
+        type === 'application/json' ||
         type === 'application/xml' ||
-        type.endsWith('xml') ||
-        type.endsWith('json') ||
-        ext === 'txt' ||
-        ext === 'csv' ||
-        ext === 'json' ||
-        ext === 'md'
+        type === 'text/xml'
     ) {
-        // Universal Text Support (CSV, JSON, Logs, Code, XML)
-        return extractTextFromTXT(filePath);
-    } else if (type === 'text/html' || ext === 'html' || ext === 'htm') {
-        return extractTextFromHTML(filePath);
-    } else {
-        // First try mammoth if it might be a word document
-        try {
-            const docxResult = await extractTextFromDOCX(filePath);
-            if (docxResult && docxResult.trim().length > 10) {
-                return docxResult;
-            }
-        } catch { }
-
-        // Fallback to text reading
-        try {
-            return await extractTextFromTXT(filePath);
-        } catch {
-            throw new Error(`Unsupported document type: ${mimeType}`);
-        }
+        const text = await extractTextFromTXT(filePath);
+        return {
+            text,
+            metadata: {
+                format: ext || 'txt',
+                extractor: 'text',
+                charCount: text.trim().length,
+            },
+        };
     }
+
+    throw new DocumentExtractionError('unsupported');
+}
+
+export async function extractTextFromDocument(
+    filePath: string,
+    mimeType: string,
+    signal?: AbortSignal
+): Promise<string> {
+    const result = await extractDocument(filePath, mimeType, signal);
+    return result.text;
 }

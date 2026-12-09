@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
             },
         ];
     },
-    serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg', 'pg'],
+    serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg', 'pg', 'officeparser'],
     webpack: (config, { isServer }) => {
         if (!isServer) {
             config.resolve.fallback = {
