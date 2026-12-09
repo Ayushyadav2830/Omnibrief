@@ -4,10 +4,10 @@ import { join } from 'path';
 import { randomUUID } from 'crypto';
 import ffmpeg from 'fluent-ffmpeg';
 import ffmpegInstaller from 'ffmpeg-static';
-import { extractDocument, DocumentExtractionError } from '@/lib/document-processor';
-import { generateSummary, generateImageSummary, generateMediaSummary } from '@/lib/ai';
-import { isProcessingAbort, ProcessingTimeoutError } from '@/lib/processing-budget';
-import { isDocumentExtension } from '@/lib/upload-types';
+import { extractDocument, DocumentExtractionError } from './document-processor';
+import { generateSummary, generateImageSummary, generateMediaSummary } from './ai';
+import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
+import { isDocumentExtension } from './upload-types';
 
 // Configure ffmpeg
 if (ffmpegInstaller) {
@@ -169,7 +169,7 @@ export async function processFileWithAI(
             if (!content || content.trim().length < 30) {
                 if (ext === 'pdf' || mimeType === 'application/pdf') {
                     console.log('[Processing] Scanned PDF / weak text signal detected. Routing to Multimodal PDF Vision AI...');
-                    const { generatePDFVisionSummary } = await import('@/lib/ai');
+                    const { generatePDFVisionSummary } = await import('./ai');
                     summaryData = await generatePDFVisionSummary(filePath, signal);
                 } else {
                     throw new DocumentExtractionError('empty');
