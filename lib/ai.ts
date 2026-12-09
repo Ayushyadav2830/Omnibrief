@@ -1,8 +1,10 @@
 import Groq from 'groq-sdk';
 import fs from 'fs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { z } from 'zod';
 import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 import { DocumentExtractionError } from './document-processor';
+import { buildDocumentContext, detectDocumentType, type DocumentType } from './document-context';
 
 const MAX_PDF_VISION_BYTES = 10 * 1024 * 1024;
 
@@ -75,6 +77,105 @@ async function createGroqChatCompletion(
     throw lastError || new Error('All Groq text models failed');
 }
 
+const documentSummarySchema = z.object({
+    summary: z.string().trim().min(1, 'Summary is required').max(6000, 'Summary is oversized'),
+    keyPoints: z.array(z.string().trim().min(1)).min(3).max(10),
+    chapters: z.array(z.object({
+        time: z.string(),
+        title: z.string(),
+        description: z.string(),
+    })).optional(),
+    speakers: z.array(z.object({
+        name: z.string(),
+        traits: z.string(),
+    })).optional(),
+});
+
+const DOC_TYPE_GUIDANCE: Record<DocumentType, string> = {
+    contract: 'Focus on parties, effective/expiration dates, payment terms, key obligations, renewal/termination clauses, and explicitly stated liabilities or risks.',
+    invoice: 'Focus on vendor/buyer names, invoice number, issue/due dates, line-item totals, taxes, and total amount due.',
+    'research-paper': 'Focus on research question/hypothesis, methodology/dataset, key quantitative findings, and conclusions/limitations.',
+    report: 'Focus on scope/period, core metrics and findings, comparisons, and stated recommendations or risks.',
+    'meeting-notes': 'Focus on meeting purpose, attendees, key decisions made, and explicit action items with owners and deadlines if stated.',
+    article: 'Focus on the central thesis, supporting facts/figures, named sources, and main takeaway.',
+    transcript: 'Focus on participants, main topics discussed, key statements/decisions, and any explicit follow-ups.',
+    certificate: 'Focus on recipient name, issuing authority, credential/award title, issue/expiration dates, and IDs if present.',
+    general: 'Focus on the core purpose, main facts, figures, named entities, decisions, and conclusions.',
+};
+
+function buildDocumentSummaryPrompt(context: string, fileType: string, docType: DocumentType): string {
+    return `Task: Summarize the following ${fileType} (detected document type: ${docType}) for a busy professional.
+Type-specific guidance: ${DOC_TYPE_GUIDANCE[docType]}
+
+Requirements:
+1. Executive Summary: Write a clear, well-structured 180-250 word executive summary covering the beginning, middle, and end of the document.
+2. Key Points: Provide 7-10 concise bullet points capturing exact numbers, dates, names, and decisions from the source.
+3. Grounding: For any expected detail not present in the source, write "not stated" — never invent or extrapolate facts.
+4. Action Items & Risks: Include action items or risks only if they explicitly appear in the source text.
+5. Language: Write in the same language as the source document; if the source is mixed-language, write in English.
+6. Output: Return strictly valid JSON only. No markdown code fences, no commentary, no extra keys.
+
+Content:
+${context}
+
+Response Format (JSON only):
+{
+  "summary": "180-250 word executive summary...",
+  "keyPoints": ["Key point 1", "Key point 2", "..."]
+}`;
+}
+
+function stripAndExtractJson(rawText: string): string {
+    const trimmed = rawText.replace(/```(?:json)?\s*|\s*```/gi, '').trim();
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+        return trimmed.slice(firstBrace, lastBrace + 1);
+    }
+    return trimmed;
+}
+
+export function parseValidatedDocumentSummary(rawText: string): AISummaryResult {
+    const jsonCandidate = stripAndExtractJson(rawText);
+    const parsed = JSON.parse(jsonCandidate);
+    const validated = documentSummarySchema.parse(parsed);
+    return {
+        summary: validated.summary,
+        keyPoints: validated.keyPoints,
+        ...(validated.chapters ? { chapters: validated.chapters } : {}),
+        ...(validated.speakers ? { speakers: validated.speakers } : {}),
+    };
+}
+
+async function requestDocumentSummaryRaw(
+    prompt: string,
+    jsonMode: boolean,
+    signal?: AbortSignal,
+    allowGemini: boolean = true
+): Promise<{ text: string; usedGemini: boolean }> {
+    const apiKey = process.env.GOOGLE_AI_API_KEY;
+    if (allowGemini && apiKey && apiKey !== 'your_gemini_api_key_here') {
+        try {
+            console.log('[AI] Generating document text summary with Gemini...');
+            const model = genAI.getGenerativeModel(
+                { model: MEDIA_MODEL_GEMINI },
+                { timeout: AI_CALL_TIMEOUT_MS }
+            );
+            const result = await model.generateContent(prompt, { signal } as any);
+            const text = result.response.text();
+            if (text) return { text, usedGemini: true };
+        } catch (geminiError: any) {
+            if (isProcessingAbort(geminiError, signal)) {
+                throw geminiError;
+            }
+            console.warn('[AI] Gemini text summary failed, falling back to Groq:', geminiError?.message || geminiError);
+        }
+    }
+
+    const text = await createGroqChatCompletion(prompt, jsonMode, signal);
+    return { text, usedGemini: false };
+}
+
 export async function generateSummary(
     content: string,
     fileType: string,
@@ -84,63 +185,31 @@ export async function generateSummary(
         throw new ProcessingTimeoutError();
     }
 
-    const prompt = `Task: Summarize the following ${fileType} content for a busy professional.
-Goal: maximize time savings.
-    
-Requirements:
-1. Summary: A crystal clear, high-level overview (max 150 words).
-2. Key Points: 5-7 bullet points extracting the most critical facts, numbers, or insights.
-3. Output: Strict JSON format.
+    const docType = detectDocumentType(content);
+    const context = buildDocumentContext(content);
+    const prompt = buildDocumentSummaryPrompt(context, fileType, docType);
+    let usedGeminiOnFirstTry = false;
 
-Content:
-${content.substring(0, 15000)}
-
-Response Format (JSON):
-{
-  "summary": "Concise summary text...",
-  "keyPoints": ["Insight 1", "Insight 2", ...]
-}`;
-
-    // Primary: Use Google Gemini (gemini-3.6-flash) for ultra-fast, accurate text summaries
-    const apiKey = process.env.GOOGLE_AI_API_KEY;
-    if (apiKey && apiKey !== 'your_gemini_api_key_here') {
-        try {
-            console.log('[AI] Generating document text summary with Gemini...');
-            const model = genAI.getGenerativeModel(
-                { model: MEDIA_MODEL_GEMINI },
-                { timeout: AI_CALL_TIMEOUT_MS }
-            );
-            const result = await model.generateContent(prompt, { signal } as any);
-            const text = result.response.text();
-            const jsonMatch = text.match(/\{[\s\S]*\}/);
-            return parseAIResponse(jsonMatch ? jsonMatch[0] : text);
-        } catch (geminiError: any) {
-            if (isProcessingAbort(geminiError, signal)) {
-                throw geminiError;
-            }
-            console.warn('[AI] Gemini text summary failed, falling back to Groq:', geminiError?.message || geminiError);
-        }
-    }
-
-    // Fallback: Try Groq chat completion
     try {
-        const text = await createGroqChatCompletion(prompt, true, signal);
-        return parseAIResponse(text);
+        const res = await requestDocumentSummaryRaw(prompt, true, signal, true);
+        usedGeminiOnFirstTry = res.usedGemini;
+        return parseValidatedDocumentSummary(res.text);
     } catch (error: any) {
         if (isProcessingAbort(error, signal)) {
             throw error;
         }
-        console.error('AI text summary error (JSON mode):', error);
+        console.error('AI text summary error or invalid JSON/schema:', error);
 
         try {
-            console.log('Retrying without strict JSON mode...');
-            const text = await createGroqChatCompletion(prompt + "\nPlease output valid JSON.", false, signal);
-            return parseAIResponse(text);
+            console.log('[AI] Retrying document summary with strict JSON-only instruction...');
+            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of 3 to 10 strings). Do not include markdown fences or any text outside the JSON object.`;
+            const retryRes = await requestDocumentSummaryRaw(strictPrompt, false, signal, usedGeminiOnFirstTry);
+            return parseValidatedDocumentSummary(retryRes.text);
         } catch (retryError: any) {
             if (isProcessingAbort(retryError, signal)) {
                 throw retryError;
             }
-            console.error('AI text summary retry failed:', retryError);
+            console.error('AI text summary strict JSON retry failed:', retryError);
             return {
                 summary: GENERIC_TEXT_ERROR,
                 keyPoints: []
