@@ -30,6 +30,10 @@ const nextConfig: NextConfig = {
         ];
     },
     serverExternalPackages: ['ffmpeg-static', 'fluent-ffmpeg', 'pg', 'officeparser'],
+    outputFileTracingIncludes: {
+        '/api/upload': ['./node_modules/ffmpeg-static/**/*'],
+        '/api/process-url': ['./node_modules/ffmpeg-static/**/*'],
+    },
     webpack: (config, { isServer }) => {
         if (!isServer) {
             config.resolve.fallback = {

@@ -5,7 +5,12 @@ import { randomUUID } from 'crypto';
 import ffmpeg from 'fluent-ffmpeg';
 import ffmpegInstaller from 'ffmpeg-static';
 import { extractDocument, DocumentExtractionError } from './document-processor';
-import { generateSummary, generateImageSummary, generateMediaSummary } from './ai';
+import {
+    generateSummary,
+    generateImageSummary,
+    generateMediaSummary,
+    generateGroqMediaSummary,
+} from './ai';
 import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 import { isDocumentExtension } from './upload-types';
 
@@ -14,7 +19,24 @@ if (ffmpegInstaller) {
     ffmpeg.setFfmpegPath(ffmpegInstaller);
 }
 
-const MAX_GROQ_SIZE = 18 * 1024 * 1024; // 18MB (Safe limit for Gemini Inline Data)
+export const GEMINI_INLINE_MEDIA_MAX_BYTES = 12 * 1024 * 1024; // 12MB inline Gemini cap
+export const MAX_WHISPER_BYTES = 24 * 1024 * 1024; // 24MB compressed Whisper cap
+
+export class MediaProcessingError extends Error {
+    status: number;
+    category: 'too-large' | 'corrupt' | 'unsupported';
+
+    constructor(
+        category: 'too-large' | 'corrupt' | 'unsupported',
+        message: string,
+        status: number = category === 'too-large' || category === 'corrupt' ? 422 : 400
+    ) {
+        super(message);
+        this.name = 'MediaProcessingError';
+        this.category = category;
+        this.status = status;
+    }
+}
 
 export async function compressMedia(
     inputPath: string,
@@ -25,22 +47,12 @@ export async function compressMedia(
         throw new ProcessingTimeoutError();
     }
 
-    console.log(`[Processing] Starting enhancement & compression: ${inputPath} -> ${outputPath}`);
+    console.log(`[Processing] Starting speech MP3 conversion: ${inputPath} -> ${outputPath}`);
     return new Promise((resolve, reject) => {
         const command = ffmpeg(inputPath)
             .toFormat('mp3')
             .noVideo()
-            // Better Audio Filters:
-            // afftdn: Noise reduction
-            // highpass/lowpass: Focus on human speech frequencies (approx 80Hz - 8kHz)
-            // volume: Normalize volume
-            .audioFilters([
-                'afftdn=nf=-25', // Noise reduction
-                'highpass=f=80',  // Remove low-end rumble
-                'lowpass=f=8000', // Remove high-end hiss
-                'loudnorm'        // Normalize loudness for consistent volume
-            ])
-            .audioBitrate('32k') // Lower bitrate to ensure file fits in 18MB limit (Speech is still clear)
+            .audioBitrate('32k') // 16kHz mono 32kbps keeps ~90 min under 24MB
             .audioFrequency(16000)
             .audioChannels(1);
 
@@ -118,38 +130,53 @@ export async function processFileWithAI(
             const base64Image = buffer.toString('base64');
             summaryData = await generateImageSummary(base64Image, normalizedMimeType, signal);
         } else if (normalizedMimeType.startsWith('audio/') || normalizedMimeType.startsWith('video/')) {
-            fileType = normalizedMimeType.startsWith('audio/') ? 'audio' : 'video';
+            const isVideo = normalizedMimeType.startsWith('video/');
+            fileType = isVideo ? 'video' : 'audio';
 
-            // Check size and compress if needed
-            let processingPath = filePath;
-            let processingMimeType = normalizedMimeType;
-
-            // Always compress/convert videos, or if audio is too large
-            if (normalizedMimeType.startsWith('video/') || fileSize > MAX_GROQ_SIZE) {
-                console.log(`Media file requires optimization (${fileSize} bytes). Processing...`);
+            if (isVideo || fileSize > GEMINI_INLINE_MEDIA_MAX_BYTES) {
+                console.log(`Media file requires conversion/compression (${fileSize} bytes). Processing...`);
                 compressedFilePath = join(uploadsDir, `${fileId}_compressed.mp3`);
 
-                await compressMedia(filePath, compressedFilePath, signal);
+                try {
+                    await compressMedia(filePath, compressedFilePath, signal);
+                } catch (err: any) {
+                    if (isProcessingAbort(err, signal)) {
+                        throw new ProcessingTimeoutError();
+                    }
+                    throw new MediaProcessingError(
+                        'corrupt',
+                        'We could not decode or process this media file. Please try another recording.'
+                    );
+                }
                 if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
 
-                // Verify compression result
                 const stats = await stat(compressedFilePath);
-                console.log(`Compressed to ${stats.size} bytes`);
+                console.log(`[Processing] Compressed media to ${stats.size} bytes`);
 
                 if (stats.size < 100) {
-                    throw new Error('Compressed audio extraction failed (file empty).');
+                    throw new MediaProcessingError(
+                        'corrupt',
+                        'Compressed audio extraction failed (file empty).'
+                    );
                 }
 
-                if (stats.size > MAX_GROQ_SIZE) {
-                    throw new Error('This media file is too large to process. Try a shorter recording.');
+                if (stats.size > MAX_WHISPER_BYTES) {
+                    throw new MediaProcessingError(
+                        'too-large',
+                        'This recording is too long to process. Please upload a shorter file.'
+                    );
                 }
 
-                processingPath = compressedFilePath;
-                processingMimeType = 'audio/mp3';
+                if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
+                if (isVideo && stats.size <= GEMINI_INLINE_MEDIA_MAX_BYTES) {
+                    summaryData = await generateMediaSummary(compressedFilePath, 'audio/mp3', signal);
+                } else {
+                    summaryData = await generateGroqMediaSummary(compressedFilePath, signal);
+                }
+            } else {
+                if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
+                summaryData = await generateMediaSummary(filePath, normalizedMimeType, signal);
             }
-
-            if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
-            summaryData = await generateMediaSummary(processingPath, processingMimeType, signal);
         } else if (
             isDocumentExtension(ext) ||
             normalizedMimeType.startsWith('text/') ||

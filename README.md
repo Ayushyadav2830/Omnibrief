@@ -25,10 +25,10 @@ OmniBrief isn't just a summarizer; it's your personal AI research assistant. By 
 
 #### 🧠 **Advanced Dual-AI Engine**
 - **Google Gemini 3.6 Flash**: Powers deep media & vision understanding, enabling **Speaker Identification**, **Smart Chapters**, and complex visual analysis.
-- **Groq (Llama 3.3 & Whisper-v3)**: Delivers lightning-fast text summaries and robust fallback transcription.
+- **Groq (Llama & Whisper `large-v3-turbo`)**: Delivers lightning-fast text summaries and robust audio transcription (up to 24MB compressed).
 
 #### 🛠️ **Smart Processing Pipeline**
-- **Auto-Optimization**: Automatically cleans, normalizes, and compresses audio within the ~50s server processing budget (Vercel Hobby functions are capped at 60s).
+- **Auto-Optimization**: Automatically converts/compresses audio & video (16kHz mono 32kbps MP3) within the 240s media processing budget (documents stay on the 50s budget; Vercel Hobby functions support up to 300s).
 - **Robust Fallbacks**: Intelligent routing ensures your task completes even if primary AI services are busy.
 
 #### 💎 **Premium Experience**
@@ -185,7 +185,7 @@ OmniBrief is built with a modern, scalable stack:
   - `officeparser` & `html-to-text`: Document text extraction
 - **AI Layers**:
   - **Orchestration**: Custom fallback logic ensuring 99.9% reliability
-  - **Models**: Llama 3.3 (Text), Whisper-v3 (Audio), Google Gemini 3.6 Flash (Multimodal & Vision AI)
+  - **Models**: Llama / GPT-OSS (Text), Whisper `large-v3-turbo` (Audio up to 24MB compressed), Google Gemini 3.6 Flash (Multimodal & Vision AI)
 - **Testing**: Vitest test suite (`__tests__/`) for unit coverage
 
 ---
@@ -193,8 +193,8 @@ OmniBrief is built with a modern, scalable stack:
 ## 🔒 Limitations
 
 To ensure smooth performance during the demo/beta:
-- **Max Upload Size**: 4MB hard upload limit (aligned with Vercel Hobby request limits).
-- **Processing Budget**: Processing must finish within the ~50s server budget (Vercel Hobby functions are capped at 60s).
+- **Max Upload Size**: 4MB hard direct upload limit (aligned with Vercel Hobby request limits); URL media downloads support up to 25MB raw and 24MB compressed audio for Whisper `large-v3-turbo`.
+- **Processing Budget**: Documents run within a 50s app budget and media runs within a 240s app budget (Vercel Hobby functions support up to 300s).
 - **YouTube**: Supports public, non-age-restricted videos only.
 
 ---
