@@ -222,7 +222,7 @@ describe('/api/process-url Routing & Failure Semantics', () => {
         });
 
         const res = await processUrlPOST(req as any);
-        expect(res.status).toBe(400);
+        expect(res.status).toBe(422);
         expect(mockYtdlGetInfo).toHaveBeenCalled();
         expect(mockSaveSummary).not.toHaveBeenCalled();
     });

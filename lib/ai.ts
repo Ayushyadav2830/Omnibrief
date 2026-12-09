@@ -77,8 +77,11 @@ async function createGroqChatCompletion(
                 messages: [{ role: 'user', content: prompt }],
                 model: model,
                 temperature: 0.4,
-                max_tokens: 3000,
+                max_tokens: 1800,
             };
+            if (model.includes('gpt-oss')) {
+                options.reasoning_effort = 'low';
+            }
             if (jsonMode) {
                 options.response_format = { type: 'json_object' };
             }
@@ -229,12 +232,20 @@ export async function generateSummary(
     const normalized = normalizeDocumentText(content);
     const docType = detectDocumentType(normalized);
     const spec = getAdaptiveSummarySpec(normalized.length);
-    const context = buildDocumentContext(normalized, 32_000);
+    const context = buildDocumentContext(normalized, 20_000);
     const prompt = buildDocumentSummaryPrompt(context, fileType, docType, spec);
+
+    const parseAndEnforceCount = (rawText: string): AISummaryResult => {
+        const result = parseValidatedDocumentSummary(rawText);
+        if (result.keyPoints.length < spec.minKeyPoints) {
+            throw new Error(`Expected at least ${spec.minKeyPoints} keyPoints, got ${result.keyPoints.length}`);
+        }
+        return result;
+    };
 
     try {
         const raw = await requestDocumentSummaryRaw(prompt, true, signal, true);
-        return parseValidatedDocumentSummary(raw);
+        return parseAndEnforceCount(raw);
     } catch (error: any) {
         if (isProcessingAbort(error, signal)) {
             throw error;
@@ -243,9 +254,9 @@ export async function generateSummary(
 
         try {
             console.log('[AI] Retrying document summary with strict JSON-only instruction...');
-            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of ${spec.minKeyPoints} to ${spec.maxKeyPoints} strings). Do not include markdown fences or any text outside the JSON object.`;
+            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of at least ${spec.minKeyPoints} and at most ${spec.maxKeyPoints} strings). Do not include markdown fences or any text outside the JSON object.`;
             const retryRaw = await requestDocumentSummaryRaw(strictPrompt, false, signal, false);
-            return parseValidatedDocumentSummary(retryRaw);
+            return parseAndEnforceCount(retryRaw);
         } catch (retryError: any) {
             if (isProcessingAbort(retryError, signal)) {
                 throw retryError;

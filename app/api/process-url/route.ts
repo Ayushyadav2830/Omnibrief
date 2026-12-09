@@ -49,6 +49,13 @@ const FETCH_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or video URL.";
 
+class YouTubeFallbackError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'YouTubeFallbackError';
+    }
+}
+
 async function fetchWithValidatedRedirects(
     initialUrl: string,
     budgetSignal?: AbortSignal
@@ -242,9 +249,9 @@ export async function POST(request: NextRequest) {
                     console.error('[URL] ytdl-core fallback failed:', ytdlError);
                     const msg = ytdlError?.message || '';
                     if (msg.includes('Sign in to confirm you’re not a bot') || msg.includes('bot')) {
-                        throw new Error('YouTube bot verification detected on server. Please upload the audio/video file directly via "Upload File", or add YOUTUBE_COOKIE to Vercel environment variables.');
+                        throw new YouTubeFallbackError('This YouTube video has no captions and requires verification to download audio. Please upload the audio or video file directly.');
                     }
-                    throw new Error(`Failed to download YouTube video: ${msg || 'Stream download failed'}`);
+                    throw new YouTubeFallbackError("This YouTube video has no captions and its audio couldn't be downloaded right now. Please upload the audio or video file directly.");
                 }
             }
 
@@ -454,7 +461,7 @@ export async function POST(request: NextRequest) {
                 { status: 413 }
             );
         }
-        if (error instanceof ArticleExtractionError) {
+        if (error instanceof ArticleExtractionError || error instanceof YouTubeFallbackError) {
             return NextResponse.json(
                 { success: false, error: error.message },
                 { status: 422 }
