@@ -9,6 +9,25 @@ export type DocumentType =
     | 'certificate'
     | 'general';
 
+export interface AdaptiveSummarySpec {
+    summaryWords: string;
+    minKeyPoints: number;
+    maxKeyPoints: number;
+}
+
+export function getAdaptiveSummarySpec(charLength: number): AdaptiveSummarySpec {
+    if (charLength < 300) {
+        return { summaryWords: '40-80', minKeyPoints: 1, maxKeyPoints: 3 };
+    }
+    if (charLength < 1500) {
+        return { summaryWords: '50-100', minKeyPoints: 2, maxKeyPoints: 4 };
+    }
+    if (charLength <= 20000) {
+        return { summaryWords: '100-180', minKeyPoints: 4, maxKeyPoints: 7 };
+    }
+    return { summaryWords: '180-250', minKeyPoints: 7, maxKeyPoints: 10 };
+}
+
 const DEFAULT_MAX_CHARS = 90_000;
 
 const STOPWORDS = new Set([

@@ -2,16 +2,32 @@ import Groq from 'groq-sdk';
 import fs from 'fs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { z } from 'zod';
-import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
+import { combineAbortSignals, isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 import { DocumentExtractionError } from './document-processor';
-import { buildDocumentContext, detectDocumentType, type DocumentType } from './document-context';
+import {
+    buildDocumentContext,
+    detectDocumentType,
+    getAdaptiveSummarySpec,
+    normalizeDocumentText,
+    type AdaptiveSummarySpec,
+    type DocumentType,
+} from './document-context';
 
 const MAX_PDF_VISION_BYTES = 10 * 1024 * 1024;
 
 const AI_CALL_TIMEOUT_MS = 20_000;
+const TEXT_CALL_TIMEOUT_MS = 10_000;
+const MAX_GROQ_TEXT_MODELS = 2;
 const GENERIC_TEXT_ERROR = "We couldn't generate a summary right now. Please try again.";
 const GENERIC_MEDIA_ERROR = "We couldn't process this media file right now. Please try again.";
 const GENERIC_IMAGE_ERROR = "We couldn't analyze this image right now. Please try again.";
+
+export class SummaryGenerationError extends Error {
+    constructor(message: string = GENERIC_TEXT_ERROR) {
+        super(message);
+        this.name = 'SummaryGenerationError';
+    }
+}
 
 // Initialize AI Clients
 const groq = new Groq({
@@ -25,7 +41,7 @@ const genAI = new GoogleGenerativeAI(process.env.GOOGLE_AI_API_KEY || '');
 // Model Candidate Lists for Auto-Fallback
 const TEXT_MODELS = [
     'openai/gpt-oss-20b',
-    'groq/compound',
+    'llama-3.3-70b-versatile',
     'qwen/qwen3.6-27b'
 ];
 
@@ -45,24 +61,28 @@ export interface AISummaryResult {
 async function createGroqChatCompletion(
     prompt: string,
     jsonMode: boolean = true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    perCallTimeoutMs: number = AI_CALL_TIMEOUT_MS,
+    maxModels: number = TEXT_MODELS.length
 ): Promise<string> {
     let lastError: any = null;
 
-    for (const model of TEXT_MODELS) {
+    for (const model of TEXT_MODELS.slice(0, maxModels)) {
         if (signal?.aborted) {
             throw new ProcessingTimeoutError();
         }
+        const callSignal = combineAbortSignals(AbortSignal.timeout(perCallTimeoutMs), signal);
         try {
             const options: any = {
                 messages: [{ role: 'user', content: prompt }],
                 model: model,
                 temperature: 0.4,
+                max_tokens: 1500,
             };
             if (jsonMode) {
                 options.response_format = { type: 'json_object' };
             }
-            const completion = await groq.chat.completions.create(options, { signal });
+            const completion = await groq.chat.completions.create(options, { signal: callSignal });
             const content = completion.choices[0]?.message?.content;
             if (content) return content;
         } catch (error: any) {
@@ -79,7 +99,7 @@ async function createGroqChatCompletion(
 
 const documentSummarySchema = z.object({
     summary: z.string().trim().min(1, 'Summary is required').max(6000, 'Summary is oversized'),
-    keyPoints: z.array(z.string().trim().min(1)).min(3).max(10),
+    keyPoints: z.array(z.string().trim().min(1)).min(1).max(10),
     chapters: z.array(z.object({
         time: z.string(),
         title: z.string(),
@@ -103,13 +123,18 @@ const DOC_TYPE_GUIDANCE: Record<DocumentType, string> = {
     general: 'Focus on the core purpose, main facts, figures, named entities, decisions, and conclusions.',
 };
 
-function buildDocumentSummaryPrompt(context: string, fileType: string, docType: DocumentType): string {
+export function buildDocumentSummaryPrompt(
+    context: string,
+    fileType: string,
+    docType: DocumentType,
+    spec: AdaptiveSummarySpec
+): string {
     return `Task: Summarize the following ${fileType} (detected document type: ${docType}) for a busy professional.
 Type-specific guidance: ${DOC_TYPE_GUIDANCE[docType]}
 
 Requirements:
-1. Executive Summary: Write a clear, well-structured 180-250 word executive summary covering the beginning, middle, and end of the document.
-2. Key Points: Provide 7-10 concise bullet points capturing exact numbers, dates, names, and decisions from the source.
+1. Executive Summary: Write a clear, well-structured ${spec.summaryWords} word executive summary proportional to the source length.
+2. Key Points: Provide ${spec.minKeyPoints}-${spec.maxKeyPoints} concise bullet points capturing exact numbers, dates, names, and decisions from the source.
 3. Grounding: For any expected detail not present in the source, write "not stated" — never invent or extrapolate facts.
 4. Action Items & Risks: Include action items or risks only if they explicitly appear in the source text.
 5. Language: Write in the same language as the source document; if the source is mixed-language, write in English.
@@ -120,8 +145,8 @@ ${context}
 
 Response Format (JSON only):
 {
-  "summary": "180-250 word executive summary...",
-  "keyPoints": ["Key point 1", "Key point 2", "..."]
+  "summary": "${spec.summaryWords} word executive summary...",
+  "keyPoints": ["Key point 1", "..."]
 }`;
 }
 
@@ -151,29 +176,45 @@ async function requestDocumentSummaryRaw(
     prompt: string,
     jsonMode: boolean,
     signal?: AbortSignal,
-    allowGemini: boolean = true
-): Promise<{ text: string; usedGemini: boolean }> {
+    allowGeminiFallback: boolean = true
+): Promise<string> {
+    try {
+        return await createGroqChatCompletion(
+            prompt,
+            jsonMode,
+            signal,
+            TEXT_CALL_TIMEOUT_MS,
+            MAX_GROQ_TEXT_MODELS
+        );
+    } catch (groqError: any) {
+        if (isProcessingAbort(groqError, signal)) {
+            throw groqError;
+        }
+        console.warn('[AI] Groq text summary failed, checking Gemini fallback:', groqError?.message || groqError);
+    }
+
     const apiKey = process.env.GOOGLE_AI_API_KEY;
-    if (allowGemini && apiKey && apiKey !== 'your_gemini_api_key_here') {
+    if (allowGeminiFallback && apiKey && apiKey !== 'your_gemini_api_key_here') {
         try {
-            console.log('[AI] Generating document text summary with Gemini...');
+            console.log('[AI] Falling back to Gemini for document text summary...');
+            const geminiSignal = combineAbortSignals(AbortSignal.timeout(TEXT_CALL_TIMEOUT_MS), signal);
             const model = genAI.getGenerativeModel(
                 { model: MEDIA_MODEL_GEMINI },
-                { timeout: AI_CALL_TIMEOUT_MS }
+                { timeout: TEXT_CALL_TIMEOUT_MS }
             );
-            const result = await model.generateContent(prompt, { signal } as any);
+            const result = await model.generateContent(prompt, { signal: geminiSignal } as any);
             const text = result.response.text();
-            if (text) return { text, usedGemini: true };
+            if (text) return text;
         } catch (geminiError: any) {
             if (isProcessingAbort(geminiError, signal)) {
                 throw geminiError;
             }
-            console.warn('[AI] Gemini text summary failed, falling back to Groq:', geminiError?.message || geminiError);
+            console.warn('[AI] Gemini fallback text summary failed:', geminiError?.message || geminiError);
+            throw geminiError;
         }
     }
 
-    const text = await createGroqChatCompletion(prompt, jsonMode, signal);
-    return { text, usedGemini: false };
+    throw new SummaryGenerationError(GENERIC_TEXT_ERROR);
 }
 
 export async function generateSummary(
@@ -185,15 +226,15 @@ export async function generateSummary(
         throw new ProcessingTimeoutError();
     }
 
-    const docType = detectDocumentType(content);
-    const context = buildDocumentContext(content);
-    const prompt = buildDocumentSummaryPrompt(context, fileType, docType);
-    let usedGeminiOnFirstTry = false;
+    const normalized = normalizeDocumentText(content);
+    const docType = detectDocumentType(normalized);
+    const spec = getAdaptiveSummarySpec(normalized.length);
+    const context = buildDocumentContext(normalized, 32_000);
+    const prompt = buildDocumentSummaryPrompt(context, fileType, docType, spec);
 
     try {
-        const res = await requestDocumentSummaryRaw(prompt, true, signal, true);
-        usedGeminiOnFirstTry = res.usedGemini;
-        return parseValidatedDocumentSummary(res.text);
+        const raw = await requestDocumentSummaryRaw(prompt, true, signal, true);
+        return parseValidatedDocumentSummary(raw);
     } catch (error: any) {
         if (isProcessingAbort(error, signal)) {
             throw error;
@@ -202,18 +243,15 @@ export async function generateSummary(
 
         try {
             console.log('[AI] Retrying document summary with strict JSON-only instruction...');
-            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of 3 to 10 strings). Do not include markdown fences or any text outside the JSON object.`;
-            const retryRes = await requestDocumentSummaryRaw(strictPrompt, false, signal, usedGeminiOnFirstTry);
-            return parseValidatedDocumentSummary(retryRes.text);
+            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of ${spec.minKeyPoints} to ${spec.maxKeyPoints} strings). Do not include markdown fences or any text outside the JSON object.`;
+            const retryRaw = await requestDocumentSummaryRaw(strictPrompt, false, signal, false);
+            return parseValidatedDocumentSummary(retryRaw);
         } catch (retryError: any) {
             if (isProcessingAbort(retryError, signal)) {
                 throw retryError;
             }
             console.error('AI text summary strict JSON retry failed:', retryError);
-            return {
-                summary: GENERIC_TEXT_ERROR,
-                keyPoints: []
-            };
+            throw new SummaryGenerationError(GENERIC_TEXT_ERROR);
         }
     }
 }

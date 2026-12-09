@@ -3,10 +3,14 @@ import {
     normalizeDocumentText,
     buildDocumentContext,
     detectDocumentType,
+    getAdaptiveSummarySpec,
 } from '../lib/document-context';
 
-const { mockCreate } = vi.hoisted(() => ({
+const { mockCreate, mockSaveSummary, mockGetAuthUser, mockCheckRateLimit } = vi.hoisted(() => ({
     mockCreate: vi.fn(),
+    mockSaveSummary: vi.fn(),
+    mockGetAuthUser: vi.fn(),
+    mockCheckRateLimit: vi.fn(),
 }));
 
 vi.mock('groq-sdk', () => {
@@ -21,7 +25,27 @@ vi.mock('groq-sdk', () => {
     };
 });
 
-import { generateSummary, parseValidatedDocumentSummary } from '../lib/ai';
+vi.mock('@/lib/database', () => ({
+    saveSummary: mockSaveSummary,
+}));
+
+vi.mock('@/lib/auth', () => ({
+    getAuthUser: mockGetAuthUser,
+}));
+
+vi.mock('@/lib/rate-limit', () => ({
+    checkRateLimit: mockCheckRateLimit,
+    getClientIp: () => '127.0.0.1',
+    createRateLimitResponse: () => new Response('Rate limited', { status: 429 }),
+}));
+
+import {
+    generateSummary,
+    parseValidatedDocumentSummary,
+    buildDocumentSummaryPrompt,
+    SummaryGenerationError,
+} from '../lib/ai';
+import { POST as uploadPOST } from '../app/api/upload/route';
 
 describe('Document Context & Type Detection (lib/document-context.ts)', () => {
     it('leaves a clean short document unchanged', () => {
@@ -63,6 +87,18 @@ describe('Document Context & Type Detection (lib/document-context.ts)', () => {
         expect(detectDocumentType(transcriptText)).toBe('transcript');
         expect(detectDocumentType('Just a brief note about groceries.')).toBe('general');
     });
+
+    it('computes adaptive summary specs across all document length tiers', () => {
+        expect(getAdaptiveSummarySpec(150)).toEqual({ summaryWords: '40-80', minKeyPoints: 1, maxKeyPoints: 3 });
+        expect(getAdaptiveSummarySpec(800)).toEqual({ summaryWords: '50-100', minKeyPoints: 2, maxKeyPoints: 4 });
+        expect(getAdaptiveSummarySpec(5000)).toEqual({ summaryWords: '100-180', minKeyPoints: 4, maxKeyPoints: 7 });
+        expect(getAdaptiveSummarySpec(25000)).toEqual({ summaryWords: '180-250', minKeyPoints: 7, maxKeyPoints: 10 });
+
+        const shortPrompt = buildDocumentSummaryPrompt('Short note.', 'document', 'general', getAdaptiveSummarySpec(100));
+        expect(shortPrompt).toContain('40-80 word');
+        expect(shortPrompt).toContain('1-3 concise bullet points');
+        expect(shortPrompt).not.toContain('7-10');
+    });
 });
 
 describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
@@ -71,8 +107,30 @@ describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
         delete process.env.GOOGLE_AI_API_KEY;
     });
 
+    it('succeeds on a short document with 1-3 keyPoints and adaptive prompt', async () => {
+        const shortText = 'Q1 uptime reached 99.94% across 12 clusters. Failover rolled out on Feb 14, 2026.';
+        mockCreate.mockResolvedValueOnce({
+            choices: [
+                {
+                    message: {
+                        content: JSON.stringify({
+                            summary: 'Q1 uptime reached 99.94% across 12 clusters following the February 14, 2026 failover rollout.',
+                            keyPoints: ['99.94% uptime across 12 clusters', 'Failover rolled out Feb 14, 2026'],
+                        }),
+                    },
+                },
+            ],
+        });
+
+        const result = await generateSummary(shortText, 'document');
+        expect(mockCreate).toHaveBeenCalledTimes(1);
+        expect(result.keyPoints).toHaveLength(2);
+        const sentPrompt = mockCreate.mock.calls[0][0].messages[0].content as string;
+        expect(sentPrompt).toContain('40-80 word');
+        expect(sentPrompt).toContain('1-3 concise bullet points');
+    });
+
     it('includes unique markers at ~50% and ~95% of a 100k+ char document in the AI prompt', async () => {
-        // Build a ~120,000-character document with unique markers at ~50% and ~95%
         const fillerSentence = 'This routine operational paragraph describes standard warehouse inventory checks and daily shipping logs. ';
         const sentences: string[] = [];
         for (let i = 0; i < 1200; i++) {
@@ -122,7 +180,7 @@ describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
                 choices: [
                     {
                         message: {
-                            content: '```json\n{"summary":"Recovered valid summary after retry.","keyPoints":["Point 1","Point 2","Point 3"]}\n```',
+                            content: '```json\n{"summary":"Recovered valid summary after retry.","keyPoints":["Point 1","Point 2"]}\n```',
                         },
                     },
                 ],
@@ -131,34 +189,63 @@ describe('Whole-Document Summary Engine (lib/ai.ts)', () => {
         const result = await generateSummary('Short valid report text about Q1 metrics.', 'document');
         expect(mockCreate).toHaveBeenCalledTimes(2);
         expect(result.summary).toBe('Recovered valid summary after retry.');
-        expect(result.keyPoints).toEqual(['Point 1', 'Point 2', 'Point 3']);
+        expect(result.keyPoints).toEqual(['Point 1', 'Point 2']);
     });
 
-    it('returns a controlled generic error on repeated invalid JSON and never leaks raw model text', async () => {
+    it('throws SummaryGenerationError on repeated invalid JSON and never leaks raw model text', async () => {
         const rawGarbage = 'RAW_MODEL_LEAK_TEXT_SHOULD_NEVER_APPEAR_IN_RESPONSE {{{';
         mockCreate
             .mockResolvedValueOnce({ choices: [{ message: { content: rawGarbage } }] })
             .mockResolvedValueOnce({ choices: [{ message: { content: rawGarbage } }] });
 
-        const result = await generateSummary('Short valid report text.', 'document');
+        await expect(generateSummary('Short valid report text.', 'document')).rejects.toThrow(
+            SummaryGenerationError
+        );
         expect(mockCreate).toHaveBeenCalledTimes(2);
-        expect(result.summary).toBe("We couldn't generate a summary right now. Please try again.");
-        expect(result.summary).not.toContain('RAW_MODEL_LEAK_TEXT');
-        expect(result.keyPoints).toEqual([]);
     });
 
-    it('rejects missing keyPoints and oversized outputs via Zod validation', () => {
+    it('does not call saveSummary and returns 502 when upload summary generation fails', async () => {
+        mockGetAuthUser.mockResolvedValueOnce({ userId: 'user-1', email: 'test@example.com' });
+        mockCheckRateLimit.mockResolvedValueOnce({ success: true, limit: 10, remaining: 9, reset: 60 });
+        const rawGarbage = 'BROKEN_JSON_OUTPUT';
+        mockCreate
+            .mockResolvedValueOnce({ choices: [{ message: { content: rawGarbage } }] })
+            .mockResolvedValueOnce({ choices: [{ message: { content: rawGarbage } }] });
+
+        const form = new FormData();
+        form.append(
+            'file',
+            new File(['This is a short valid text document for upload failure verification.'], 'note.txt', {
+                type: 'text/plain',
+            })
+        );
+        const req = new Request('http://localhost/api/upload', {
+            method: 'POST',
+            body: form,
+        });
+
+        const res = await uploadPOST(req as any);
+        const body = await res.json();
+
+        expect(res.status).toBe(502);
+        expect(body.success).toBe(false);
+        expect(body.error).toBe("We couldn't generate a summary right now. Please try again.");
+        expect(mockSaveSummary).not.toHaveBeenCalled();
+    });
+
+    it('validates adaptive keyPoints (1-10) and rejects empty/oversized outputs via Zod', () => {
+        expect(
+            parseValidatedDocumentSummary(
+                JSON.stringify({ summary: 'Valid short summary', keyPoints: ['Single key point'] })
+            ).keyPoints
+        ).toEqual(['Single key point']);
+
         expect(() =>
             parseValidatedDocumentSummary(JSON.stringify({ summary: 'Only summary, no keyPoints' }))
         ).toThrow();
 
         expect(() =>
-            parseValidatedDocumentSummary(
-                JSON.stringify({
-                    summary: 'Valid summary',
-                    keyPoints: ['Only one point'],
-                })
-            )
+            parseValidatedDocumentSummary(JSON.stringify({ summary: 'Empty keyPoints', keyPoints: [] }))
         ).toThrow();
 
         expect(() =>

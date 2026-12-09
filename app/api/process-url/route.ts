@@ -14,6 +14,7 @@ import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { DocumentExtractionError } from '@/lib/document-processor';
+import { SummaryGenerationError } from '@/lib/ai';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import {
     assertPublicHttpUrl,
@@ -350,6 +351,15 @@ export async function POST(request: NextRequest) {
             return NextResponse.json(
                 { success: false, error: error.message },
                 { status }
+            );
+        }
+        if (error instanceof SummaryGenerationError) {
+            return NextResponse.json(
+                { success: false, error: error.message },
+                {
+                    status: 502,
+                    headers: { 'Cache-Control': 'private, no-store' },
+                }
             );
         }
         return NextResponse.json(
