@@ -77,7 +77,7 @@ async function createGroqChatCompletion(
                 messages: [{ role: 'user', content: prompt }],
                 model: model,
                 temperature: 0.4,
-                max_tokens: 1500,
+                max_tokens: 3000,
             };
             if (jsonMode) {
                 options.response_format = { type: 'json_object' };
