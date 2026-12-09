@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import {
-    findUserByEmail,
-    recordLoginAttempt,
-    countRecentFailedLoginAttempts,
-} from '@/lib/database';
+import { findUserByEmail } from '@/lib/database';
 import { generateToken, withPrivateNoStore } from '@/lib/auth';
-import { getClientIp } from '@/lib/rate-limit';
+import {
+    consumeRateLimit,
+    refundRateLimit,
+    getClientIp,
+} from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
 
@@ -15,8 +15,22 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_IP_FAILURES = 20;
 const MAX_EMAIL_FAILURES = 5;
 
+function loginRateLimitResponse(reset: number) {
+    const retryAfter = Math.max(1, reset - Math.floor(Date.now() / 1000));
+    return withPrivateNoStore(NextResponse.json(
+        {
+            success: false,
+            error: 'Too many failed login attempts. Please try again later.',
+        },
+        {
+            status: 429,
+            headers: { 'Retry-After': String(retryAfter) },
+        }
+    ));
+}
+
 const loginSchema = z.object({
-    email: z.string().trim().email('Invalid email address'),
+    email: z.string().trim().max(254, 'Email is too long').email('Invalid email address'),
     password: z.string().min(1, 'Password is required'),
 });
 
@@ -37,29 +51,32 @@ export async function POST(request: NextRequest) {
         const { email, password } = validation.data;
         const normalizedEmail = email.trim().toLowerCase();
 
-        // DB-backed sliding 15-minute window rate limiting (per-IP and per-email)
-        const { ipFailures, emailFailures, retryAfterSeconds } =
-            await countRecentFailedLoginAttempts(ip, normalizedEmail, LOGIN_WINDOW_MS);
+        // Atomic DB-backed sliding 15-minute window rate limiting (per-email and per-IP)
+        const emailKey = `login:email:${normalizedEmail}`;
+        const ipKey = `login:ip:${ip}`;
 
-        if (ipFailures >= MAX_IP_FAILURES || emailFailures >= MAX_EMAIL_FAILURES) {
-            return withPrivateNoStore(NextResponse.json(
-                {
-                    success: false,
-                    error: 'Too many failed login attempts. Please try again later.',
-                },
-                {
-                    status: 429,
-                    headers: {
-                        'Retry-After': String(retryAfterSeconds),
-                    },
-                }
-            ));
+        const emailLimit = await consumeRateLimit(emailKey, {
+            limit: MAX_EMAIL_FAILURES,
+            windowMs: LOGIN_WINDOW_MS,
+        });
+        if (!emailLimit.success) {
+            await refundRateLimit(emailKey);
+            return loginRateLimitResponse(emailLimit.reset);
+        }
+
+        const ipLimit = await consumeRateLimit(ipKey, {
+            limit: MAX_IP_FAILURES,
+            windowMs: LOGIN_WINDOW_MS,
+        });
+        if (!ipLimit.success) {
+            await refundRateLimit(emailKey);
+            await refundRateLimit(ipKey);
+            return loginRateLimitResponse(ipLimit.reset);
         }
 
         // Find user
         const user = await findUserByEmail(normalizedEmail);
         if (!user) {
-            await recordLoginAttempt({ ip, email: normalizedEmail, success: false });
             return withPrivateNoStore(NextResponse.json(
                 { success: false, error: 'Invalid email or password' },
                 { status: 401 }
@@ -69,14 +86,14 @@ export async function POST(request: NextRequest) {
         // Verify password
         const isValidPassword = await bcrypt.compare(password, user.password);
         if (!isValidPassword) {
-            await recordLoginAttempt({ ip, email: normalizedEmail, success: false });
             return withPrivateNoStore(NextResponse.json(
                 { success: false, error: 'Invalid email or password' },
                 { status: 401 }
             ));
         }
 
-        await recordLoginAttempt({ ip, email: normalizedEmail, success: true });
+        // Successful login: refund failure-tracking reservations
+        await Promise.all([refundRateLimit(emailKey), refundRateLimit(ipKey)]);
 
         // TODO: Reject unverified users with 403 once emailVerified is added to the User model.
 

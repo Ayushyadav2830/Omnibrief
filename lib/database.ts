@@ -1,14 +1,5 @@
-import fs from 'fs/promises';
-import path from 'path';
-import os from 'os';
-import { randomUUID } from 'crypto';
-import { User, Summary, LoginAttempt } from '@/types';
-
-let inMemoryUsers: User[] = [];
-let inMemorySummaries: Summary[] = [];
-let inMemoryLoginAttempts: LoginAttempt[] = [];
-let isInMemoryFallback = false;
-let userWriteQueue: Promise<void> = Promise.resolve();
+import { query } from './db';
+import { User, Summary } from '../types';
 
 export class DuplicateEmailError extends Error {
     readonly code = 'P2002';
@@ -18,242 +9,155 @@ export class DuplicateEmailError extends Error {
     }
 }
 
-function getDataDir(): string {
-    if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
-        return path.join(os.tmpdir(), 'omnibrief-data');
-    }
-    return path.join(process.cwd(), 'data');
+interface UserRow {
+    id: string;
+    email: string;
+    name: string;
+    password_hash: string;
+    created_at: Date | string;
 }
 
-function getUsersFile() {
-    return path.join(getDataDir(), 'users.json');
+interface SummaryRow {
+    id: string;
+    user_id: string;
+    file_name: string;
+    file_type: string;
+    file_size: string | number;
+    summary: string;
+    key_points: string[] | null;
+    chapters: { time: string; title: string; description: string }[] | null;
+    speakers: { name: string; traits: string }[] | null;
+    created_at: Date | string;
+    processing_time: number;
 }
 
-function getSummariesFile() {
-    return path.join(getDataDir(), 'summaries.json');
+function mapUserRow(row: UserRow): User {
+    return {
+        id: row.id,
+        email: row.email,
+        name: row.name,
+        password: row.password_hash,
+        createdAt: new Date(row.created_at).toISOString(),
+    };
 }
 
-function getLoginAttemptsFile() {
-    return path.join(getDataDir(), 'login-attempts.json');
-}
-
-async function ensureDataDir() {
-    const dir = getDataDir();
-    try {
-        await fs.access(dir);
-    } catch {
-        try {
-            await fs.mkdir(dir, { recursive: true });
-        } catch {
-            isInMemoryFallback = true;
-        }
-    }
-}
-
-// User operations
-export async function getUsers(): Promise<User[]> {
-    if (isInMemoryFallback) return inMemoryUsers;
-    await ensureDataDir();
-    try {
-        const usersFile = getUsersFile();
-        const data = await fs.readFile(usersFile, 'utf-8');
-        const parsed = JSON.parse(data);
-        if (Array.isArray(parsed)) {
-            inMemoryUsers = parsed;
-            return parsed;
-        }
-        return inMemoryUsers;
-    } catch {
-        try {
-            const localFile = path.join(process.cwd(), 'data', 'users.json');
-            const localData = await fs.readFile(localFile, 'utf-8');
-            inMemoryUsers = JSON.parse(localData);
-            return inMemoryUsers;
-        } catch {
-            return inMemoryUsers;
-        }
-    }
+function mapSummaryRow(row: SummaryRow): Summary {
+    return {
+        id: row.id,
+        userId: row.user_id,
+        fileName: row.file_name,
+        fileType: row.file_type,
+        fileSize: Number(row.file_size),
+        summary: row.summary,
+        keyPoints: Array.isArray(row.key_points) ? row.key_points : [],
+        chapters: row.chapters ?? undefined,
+        speakers: row.speakers ?? undefined,
+        createdAt: new Date(row.created_at).toISOString(),
+        processingTime: Number(row.processing_time),
+    };
 }
 
 export async function saveUser(user: User): Promise<void> {
     const normalizedEmail = user.email.trim().toLowerCase();
-    const run = userWriteQueue.then(async () => {
-        const users = await getUsers();
-        if (users.some((u) => u.email.trim().toLowerCase() === normalizedEmail)) {
+    try {
+        await query(
+            `INSERT INTO users (id, email, name, password_hash, created_at)
+             VALUES ($1, lower($2), $3, $4, $5)`,
+            [user.id, normalizedEmail, user.name, user.password, user.createdAt]
+        );
+    } catch (error: any) {
+        if (error?.code === '23505') {
             throw new DuplicateEmailError();
         }
-        const normalizedUser: User = { ...user, email: normalizedEmail };
-        users.push(normalizedUser);
-        inMemoryUsers = users;
-        await ensureDataDir();
-        try {
-            await fs.writeFile(getUsersFile(), JSON.stringify(users, null, 2));
-        } catch (e) {
-            console.warn('Failed writing user to filesystem, using in-memory store:', e);
-            isInMemoryFallback = true;
-        }
-    });
-
-    // Keep queue alive even if a write fails with DuplicateEmailError
-    userWriteQueue = run.catch(() => {});
-    return run;
+        throw error;
+    }
 }
 
 export async function findUserByEmail(email: string): Promise<User | null> {
     const normalizedEmail = email.trim().toLowerCase();
-    const users = await getUsers();
-    return users.find(u => u.email.trim().toLowerCase() === normalizedEmail) || null;
+    const res = await query<UserRow>(
+        `SELECT id, email, name, password_hash, created_at
+         FROM users
+         WHERE lower(email) = lower($1)
+         LIMIT 1`,
+        [normalizedEmail]
+    );
+    if (res.rows.length === 0) return null;
+    return mapUserRow(res.rows[0]);
 }
 
 export async function findUserById(id: string): Promise<User | null> {
-    const users = await getUsers();
-    return users.find(u => u.id === id) || null;
-}
-
-// Summary operations
-export async function getSummaries(): Promise<Summary[]> {
-    if (isInMemoryFallback) return inMemorySummaries;
-    await ensureDataDir();
     try {
-        const data = await fs.readFile(getSummariesFile(), 'utf-8');
-        const parsed = JSON.parse(data);
-        if (Array.isArray(parsed)) {
-            inMemorySummaries = parsed;
-            return parsed;
+        const res = await query<UserRow>(
+            `SELECT id, email, name, password_hash, created_at
+             FROM users
+             WHERE id = $1
+             LIMIT 1`,
+            [id]
+        );
+        if (res.rows.length === 0) return null;
+        return mapUserRow(res.rows[0]);
+    } catch (error: any) {
+        if (error?.code === '22P02') {
+            return null;
         }
-        return inMemorySummaries;
-    } catch {
-        try {
-            const localFile = path.join(process.cwd(), 'data', 'summaries.json');
-            const localData = await fs.readFile(localFile, 'utf-8');
-            inMemorySummaries = JSON.parse(localData);
-            return inMemorySummaries;
-        } catch {
-            return inMemorySummaries;
-        }
+        throw error;
     }
 }
 
 export async function saveSummary(summary: Summary): Promise<void> {
-    const summaries = await getSummaries();
-    summaries.push(summary);
-    inMemorySummaries = summaries;
-    await ensureDataDir();
-    try {
-        await fs.writeFile(getSummariesFile(), JSON.stringify(summaries, null, 2));
-    } catch (e) {
-        console.warn('Failed writing summary to filesystem, using in-memory store:', e);
-        isInMemoryFallback = true;
-    }
-}
-
-export async function getUserSummaries(userId: string): Promise<Summary[]> {
-    const summaries = await getSummaries();
-    return summaries.filter(s => s.userId === userId).sort((a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    await query(
+        `INSERT INTO summaries (
+            id, user_id, file_name, file_type, file_size,
+            summary, key_points, chapters, speakers, created_at, processing_time
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)`,
+        [
+            summary.id,
+            summary.userId,
+            summary.fileName,
+            summary.fileType,
+            summary.fileSize,
+            summary.summary,
+            JSON.stringify(summary.keyPoints ?? []),
+            summary.chapters ? JSON.stringify(summary.chapters) : null,
+            summary.speakers ? JSON.stringify(summary.speakers) : null,
+            summary.createdAt,
+            summary.processingTime,
+        ]
     );
 }
 
-export async function getSummaryById(id: string): Promise<Summary | null> {
-    const summaries = await getSummaries();
-    return summaries.find(s => s.id === id) || null;
+export async function getUserSummaries(userId: string): Promise<Summary[]> {
+    try {
+        const res = await query<SummaryRow>(
+            `SELECT id, user_id, file_name, file_type, file_size,
+                    summary, key_points, chapters, speakers, created_at, processing_time
+             FROM summaries
+             WHERE user_id = $1
+             ORDER BY created_at DESC`,
+            [userId]
+        );
+        return res.rows.map(mapSummaryRow);
+    } catch (error: any) {
+        if (error?.code === '22P02') {
+            return [];
+        }
+        throw error;
+    }
 }
 
 export async function deleteSummary(id: string, userId: string): Promise<boolean> {
-    const summaries = await getSummaries();
-    const index = summaries.findIndex(s => s.id === id && s.userId === userId);
-
-    if (index === -1) return false;
-
-    summaries.splice(index, 1);
-    inMemorySummaries = summaries;
     try {
-        await fs.writeFile(getSummariesFile(), JSON.stringify(summaries, null, 2));
-    } catch (e) {
-        isInMemoryFallback = true;
-    }
-    return true;
-}
-
-// LoginAttempt operations (DB-backed sliding window rate limiting)
-export async function getLoginAttempts(): Promise<LoginAttempt[]> {
-    if (isInMemoryFallback) return inMemoryLoginAttempts;
-    await ensureDataDir();
-    try {
-        const data = await fs.readFile(getLoginAttemptsFile(), 'utf-8');
-        const parsed = JSON.parse(data);
-        if (Array.isArray(parsed)) {
-            inMemoryLoginAttempts = parsed;
-            return parsed;
+        const res = await query(
+            `DELETE FROM summaries WHERE id = $1 AND user_id = $2`,
+            [id, userId]
+        );
+        return (res.rowCount ?? 0) > 0;
+    } catch (error: any) {
+        if (error?.code === '22P02') {
+            return false;
         }
-        return inMemoryLoginAttempts;
-    } catch {
-        return inMemoryLoginAttempts;
+        throw error;
     }
-}
-
-export async function recordLoginAttempt(
-    attempt: Omit<LoginAttempt, 'id' | 'createdAt'>
-): Promise<void> {
-    let attempts = await getLoginAttempts();
-    const now = Date.now();
-
-    attempts.push({
-        id: randomUUID(),
-        ip: attempt.ip,
-        email: attempt.email,
-        success: attempt.success,
-        createdAt: new Date(now).toISOString(),
-    });
-
-    // Opportunistic cleanup (~1% of requests): delete rows older than 24 hours
-    if (Math.random() < 0.01) {
-        const cutoff = now - 24 * 60 * 60 * 1000;
-        attempts = attempts.filter((a) => new Date(a.createdAt).getTime() >= cutoff);
-    }
-
-    inMemoryLoginAttempts = attempts;
-    await ensureDataDir();
-    try {
-        await fs.writeFile(getLoginAttemptsFile(), JSON.stringify(attempts, null, 2));
-    } catch (e) {
-        console.warn('Failed writing login attempts to filesystem, using in-memory store:', e);
-        isInMemoryFallback = true;
-    }
-}
-
-export async function countRecentFailedLoginAttempts(
-    ip: string,
-    email: string,
-    windowMs = 15 * 60 * 1000
-): Promise<{
-    ipFailures: number;
-    emailFailures: number;
-    retryAfterSeconds: number;
-}> {
-    const attempts = await getLoginAttempts();
-    const now = Date.now();
-    const windowStart = now - windowMs;
-
-    let ipFailures = 0;
-    let emailFailures = 0;
-    let oldestRelevantMs = now;
-
-    for (const attempt of attempts) {
-        if (attempt.success) continue;
-        const ts = new Date(attempt.createdAt).getTime();
-        if (ts < windowStart) continue;
-
-        if (attempt.ip === ip) {
-            ipFailures += 1;
-            if (ts < oldestRelevantMs) oldestRelevantMs = ts;
-        }
-        if (attempt.email === email) {
-            emailFailures += 1;
-            if (ts < oldestRelevantMs) oldestRelevantMs = ts;
-        }
-    }
-
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldestRelevantMs + windowMs - now) / 1000));
-    return { ipFailures, emailFailures, retryAfterSeconds };
 }

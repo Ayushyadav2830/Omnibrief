@@ -38,7 +38,7 @@ function isAllowedUploadFile(file: File): boolean {
 export async function POST(request: NextRequest) {
     const requestId = randomUUID();
     const ip = getClientIp(request);
-    const rateLimit = checkRateLimit(`upload:${ip}`, { limit: 10, windowMs: 60 * 1000 });
+    const rateLimit = await checkRateLimit(`upload:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
         return createRateLimitResponse(rateLimit.reset);
     }

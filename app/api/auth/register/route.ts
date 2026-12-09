@@ -10,13 +10,13 @@ export const runtime = 'nodejs';
 
 const registerSchema = z.object({
     name: z.string().min(2, 'Name must be at least 2 characters'),
-    email: z.string().trim().email('Invalid email address'),
+    email: z.string().trim().max(254, 'Email is too long').email('Invalid email address'),
     password: z.string().min(6, 'Password must be at least 6 characters'),
 });
 
 export async function POST(request: NextRequest) {
     const ip = getClientIp(request);
-    const rateLimit = checkRateLimit(`register:${ip}`, { limit: 10, windowMs: 60 * 1000 });
+    const rateLimit = await checkRateLimit(`register:${ip}`, { limit: 10, windowMs: 60 * 1000 });
     if (!rateLimit.success) {
         return withPrivateNoStore(createRateLimitResponse(rateLimit.reset));
     }
