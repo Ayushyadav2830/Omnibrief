@@ -25,10 +25,8 @@ export function createProcessingBudget(budgetMs = PROCESSING_BUDGET_MS): {
 export function isProcessingAbort(error: unknown, signal?: AbortSignal): boolean {
     if (signal?.aborted) return true;
     if (error instanceof ProcessingTimeoutError) return true;
-    if (error instanceof Error) {
-        if (error.name === 'AbortError' || error.name === 'ProcessingTimeoutError') {
-            return true;
-        }
+    if (error instanceof Error && error.name === 'ProcessingTimeoutError') {
+        return true;
     }
     return false;
 }
