@@ -10,6 +10,7 @@ import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate
 import { createProcessingBudget, isProcessingAbort } from '@/lib/processing-budget';
 import { validateUploadFile } from '@/lib/upload-types';
 import { DocumentExtractionError } from '@/lib/document-processor';
+import { SummaryGenerationError } from '@/lib/ai';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -117,6 +118,15 @@ export async function POST(request: NextRequest) {
             return NextResponse.json(
                 { success: false, error: error.message },
                 { status }
+            );
+        }
+        if (error instanceof SummaryGenerationError) {
+            return NextResponse.json(
+                { success: false, error: error.message },
+                {
+                    status: 502,
+                    headers: { 'Cache-Control': 'private, no-store' },
+                }
             );
         }
         if (isProcessingAbort(error, budget.signal)) {

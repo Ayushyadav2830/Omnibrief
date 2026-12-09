@@ -15,6 +15,67 @@ test.describe('Step 9 Accessibility & Keyboard Flow', () => {
         // Clear auth cookie from API registration so we test the real login flow
         await page.context().clearCookies();
 
+        if (process.env.CI) {
+            const mockItems: Array<{
+                id: string;
+                userId: string;
+                fileName: string;
+                fileType: string;
+                fileSize: number;
+                summary: string;
+                keyPoints: string[];
+                createdAt: string;
+                processingTime: number;
+            }> = [];
+
+            await page.route('**/api/upload', async (route) => {
+                const item = {
+                    id: '00000000-0000-4000-8000-000000000001',
+                    userId: '00000000-0000-4000-8000-000000000002',
+                    fileName: 'keyboard-sample.txt',
+                    fileType: 'document',
+                    fileSize: 102,
+                    summary: 'OmniBrief summarizes documents, audio, video, and images into clear key points and executive summaries.',
+                    keyPoints: ['Supports documents, audio, video, and images'],
+                    createdAt: new Date().toISOString(),
+                    processingTime: 120,
+                };
+                mockItems.unshift(item);
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'application/json',
+                    body: JSON.stringify({ success: true, summary: item }),
+                });
+            });
+
+            await page.route('**/api/history', async (route) => {
+                if (route.request().method() === 'GET') {
+                    await route.fulfill({
+                        status: 200,
+                        contentType: 'application/json',
+                        body: JSON.stringify({ success: true, summaries: mockItems }),
+                    });
+                    return;
+                }
+                await route.continue();
+            });
+
+            await page.route('**/api/history/*', async (route) => {
+                if (route.request().method() === 'DELETE') {
+                    const id = route.request().url().split('/').pop();
+                    const idx = mockItems.findIndex((item) => item.id === id);
+                    if (idx !== -1) mockItems.splice(idx, 1);
+                    await route.fulfill({
+                        status: 200,
+                        contentType: 'application/json',
+                        body: JSON.stringify({ success: true }),
+                    });
+                    return;
+                }
+                await route.continue();
+            });
+        }
+
         await page.goto('/auth/login');
 
         // Tab to email input

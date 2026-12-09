@@ -1,15 +1,33 @@
 import Groq from 'groq-sdk';
 import fs from 'fs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
+import { z } from 'zod';
+import { combineAbortSignals, isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 import { DocumentExtractionError } from './document-processor';
+import {
+    buildDocumentContext,
+    detectDocumentType,
+    getAdaptiveSummarySpec,
+    normalizeDocumentText,
+    type AdaptiveSummarySpec,
+    type DocumentType,
+} from './document-context';
 
 const MAX_PDF_VISION_BYTES = 10 * 1024 * 1024;
 
 const AI_CALL_TIMEOUT_MS = 20_000;
+const TEXT_CALL_TIMEOUT_MS = 10_000;
+const MAX_GROQ_TEXT_MODELS = 2;
 const GENERIC_TEXT_ERROR = "We couldn't generate a summary right now. Please try again.";
 const GENERIC_MEDIA_ERROR = "We couldn't process this media file right now. Please try again.";
 const GENERIC_IMAGE_ERROR = "We couldn't analyze this image right now. Please try again.";
+
+export class SummaryGenerationError extends Error {
+    constructor(message: string = GENERIC_TEXT_ERROR) {
+        super(message);
+        this.name = 'SummaryGenerationError';
+    }
+}
 
 // Initialize AI Clients
 const groq = new Groq({
@@ -23,7 +41,7 @@ const genAI = new GoogleGenerativeAI(process.env.GOOGLE_AI_API_KEY || '');
 // Model Candidate Lists for Auto-Fallback
 const TEXT_MODELS = [
     'openai/gpt-oss-20b',
-    'groq/compound',
+    'llama-3.3-70b-versatile',
     'qwen/qwen3.6-27b'
 ];
 
@@ -43,24 +61,28 @@ export interface AISummaryResult {
 async function createGroqChatCompletion(
     prompt: string,
     jsonMode: boolean = true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    perCallTimeoutMs: number = AI_CALL_TIMEOUT_MS,
+    maxModels: number = TEXT_MODELS.length
 ): Promise<string> {
     let lastError: any = null;
 
-    for (const model of TEXT_MODELS) {
+    for (const model of TEXT_MODELS.slice(0, maxModels)) {
         if (signal?.aborted) {
             throw new ProcessingTimeoutError();
         }
+        const callSignal = combineAbortSignals(AbortSignal.timeout(perCallTimeoutMs), signal);
         try {
             const options: any = {
                 messages: [{ role: 'user', content: prompt }],
                 model: model,
                 temperature: 0.4,
+                max_tokens: 1500,
             };
             if (jsonMode) {
                 options.response_format = { type: 'json_object' };
             }
-            const completion = await groq.chat.completions.create(options, { signal });
+            const completion = await groq.chat.completions.create(options, { signal: callSignal });
             const content = completion.choices[0]?.message?.content;
             if (content) return content;
         } catch (error: any) {
@@ -75,6 +97,126 @@ async function createGroqChatCompletion(
     throw lastError || new Error('All Groq text models failed');
 }
 
+const documentSummarySchema = z.object({
+    summary: z.string().trim().min(1, 'Summary is required').max(6000, 'Summary is oversized'),
+    keyPoints: z.array(z.string().trim().min(1)).min(1).max(10),
+    chapters: z.array(z.object({
+        time: z.string(),
+        title: z.string(),
+        description: z.string(),
+    })).optional(),
+    speakers: z.array(z.object({
+        name: z.string(),
+        traits: z.string(),
+    })).optional(),
+});
+
+const DOC_TYPE_GUIDANCE: Record<DocumentType, string> = {
+    contract: 'Focus on parties, effective/expiration dates, payment terms, key obligations, renewal/termination clauses, and explicitly stated liabilities or risks.',
+    invoice: 'Focus on vendor/buyer names, invoice number, issue/due dates, line-item totals, taxes, and total amount due.',
+    'research-paper': 'Focus on research question/hypothesis, methodology/dataset, key quantitative findings, and conclusions/limitations.',
+    report: 'Focus on scope/period, core metrics and findings, comparisons, and stated recommendations or risks.',
+    'meeting-notes': 'Focus on meeting purpose, attendees, key decisions made, and explicit action items with owners and deadlines if stated.',
+    article: 'Focus on the central thesis, supporting facts/figures, named sources, and main takeaway.',
+    transcript: 'Focus on participants, main topics discussed, key statements/decisions, and any explicit follow-ups.',
+    certificate: 'Focus on recipient name, issuing authority, credential/award title, issue/expiration dates, and IDs if present.',
+    general: 'Focus on the core purpose, main facts, figures, named entities, decisions, and conclusions.',
+};
+
+export function buildDocumentSummaryPrompt(
+    context: string,
+    fileType: string,
+    docType: DocumentType,
+    spec: AdaptiveSummarySpec
+): string {
+    return `Task: Summarize the following ${fileType} (detected document type: ${docType}) for a busy professional.
+Type-specific guidance: ${DOC_TYPE_GUIDANCE[docType]}
+
+Requirements:
+1. Executive Summary: Write a clear, well-structured ${spec.summaryWords} word executive summary proportional to the source length.
+2. Key Points: Provide ${spec.minKeyPoints}-${spec.maxKeyPoints} concise bullet points capturing exact numbers, dates, names, and decisions from the source.
+3. Grounding: For any expected detail not present in the source, write "not stated" — never invent or extrapolate facts.
+4. Action Items & Risks: Include action items or risks only if they explicitly appear in the source text.
+5. Language: Write in the same language as the source document; if the source is mixed-language, write in English.
+6. Output: Return strictly valid JSON only. No markdown code fences, no commentary, no extra keys.
+
+Content:
+${context}
+
+Response Format (JSON only):
+{
+  "summary": "${spec.summaryWords} word executive summary...",
+  "keyPoints": ["Key point 1", "..."]
+}`;
+}
+
+function stripAndExtractJson(rawText: string): string {
+    const trimmed = rawText.replace(/```(?:json)?\s*|\s*```/gi, '').trim();
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+        return trimmed.slice(firstBrace, lastBrace + 1);
+    }
+    return trimmed;
+}
+
+export function parseValidatedDocumentSummary(rawText: string): AISummaryResult {
+    const jsonCandidate = stripAndExtractJson(rawText);
+    const parsed = JSON.parse(jsonCandidate);
+    const validated = documentSummarySchema.parse(parsed);
+    return {
+        summary: validated.summary,
+        keyPoints: validated.keyPoints,
+        ...(validated.chapters ? { chapters: validated.chapters } : {}),
+        ...(validated.speakers ? { speakers: validated.speakers } : {}),
+    };
+}
+
+async function requestDocumentSummaryRaw(
+    prompt: string,
+    jsonMode: boolean,
+    signal?: AbortSignal,
+    allowGeminiFallback: boolean = true
+): Promise<string> {
+    try {
+        return await createGroqChatCompletion(
+            prompt,
+            jsonMode,
+            signal,
+            TEXT_CALL_TIMEOUT_MS,
+            MAX_GROQ_TEXT_MODELS
+        );
+    } catch (groqError: any) {
+        if (isProcessingAbort(groqError, signal)) {
+            throw groqError;
+        }
+        console.warn('[AI] Groq text summary failed, checking Gemini fallback:', groqError?.message || groqError);
+    }
+
+    const apiKey = process.env.GOOGLE_AI_API_KEY;
+    if (allowGeminiFallback && apiKey && apiKey !== 'your_gemini_api_key_here') {
+        try {
+            console.log('[AI] Falling back to Gemini for document text summary...');
+            const geminiSignal = combineAbortSignals(AbortSignal.timeout(TEXT_CALL_TIMEOUT_MS), signal);
+            const model = genAI.getGenerativeModel(
+                { model: MEDIA_MODEL_GEMINI },
+                { timeout: TEXT_CALL_TIMEOUT_MS }
+            );
+            const result = await model.generateContent(prompt, { signal: geminiSignal } as any);
+            const text = result.response.text();
+            if (text) return text;
+        } catch (geminiError: any) {
+            if (isProcessingAbort(geminiError, signal)) {
+                throw geminiError;
+            }
+            console.warn('[AI] Gemini fallback text summary failed:', geminiError?.message || geminiError);
+            throw geminiError;
+        }
+    }
+
+    throw new SummaryGenerationError(GENERIC_TEXT_ERROR);
+}
+
 export async function generateSummary(
     content: string,
     fileType: string,
@@ -84,67 +226,32 @@ export async function generateSummary(
         throw new ProcessingTimeoutError();
     }
 
-    const prompt = `Task: Summarize the following ${fileType} content for a busy professional.
-Goal: maximize time savings.
-    
-Requirements:
-1. Summary: A crystal clear, high-level overview (max 150 words).
-2. Key Points: 5-7 bullet points extracting the most critical facts, numbers, or insights.
-3. Output: Strict JSON format.
+    const normalized = normalizeDocumentText(content);
+    const docType = detectDocumentType(normalized);
+    const spec = getAdaptiveSummarySpec(normalized.length);
+    const context = buildDocumentContext(normalized, 32_000);
+    const prompt = buildDocumentSummaryPrompt(context, fileType, docType, spec);
 
-Content:
-${content.substring(0, 15000)}
-
-Response Format (JSON):
-{
-  "summary": "Concise summary text...",
-  "keyPoints": ["Insight 1", "Insight 2", ...]
-}`;
-
-    // Primary: Use Google Gemini (gemini-3.6-flash) for ultra-fast, accurate text summaries
-    const apiKey = process.env.GOOGLE_AI_API_KEY;
-    if (apiKey && apiKey !== 'your_gemini_api_key_here') {
-        try {
-            console.log('[AI] Generating document text summary with Gemini...');
-            const model = genAI.getGenerativeModel(
-                { model: MEDIA_MODEL_GEMINI },
-                { timeout: AI_CALL_TIMEOUT_MS }
-            );
-            const result = await model.generateContent(prompt, { signal } as any);
-            const text = result.response.text();
-            const jsonMatch = text.match(/\{[\s\S]*\}/);
-            return parseAIResponse(jsonMatch ? jsonMatch[0] : text);
-        } catch (geminiError: any) {
-            if (isProcessingAbort(geminiError, signal)) {
-                throw geminiError;
-            }
-            console.warn('[AI] Gemini text summary failed, falling back to Groq:', geminiError?.message || geminiError);
-        }
-    }
-
-    // Fallback: Try Groq chat completion
     try {
-        const text = await createGroqChatCompletion(prompt, true, signal);
-        return parseAIResponse(text);
+        const raw = await requestDocumentSummaryRaw(prompt, true, signal, true);
+        return parseValidatedDocumentSummary(raw);
     } catch (error: any) {
         if (isProcessingAbort(error, signal)) {
             throw error;
         }
-        console.error('AI text summary error (JSON mode):', error);
+        console.error('AI text summary error or invalid JSON/schema:', error);
 
         try {
-            console.log('Retrying without strict JSON mode...');
-            const text = await createGroqChatCompletion(prompt + "\nPlease output valid JSON.", false, signal);
-            return parseAIResponse(text);
+            console.log('[AI] Retrying document summary with strict JSON-only instruction...');
+            const strictPrompt = `${prompt}\n\nCRITICAL: Output ONLY a single valid JSON object with keys "summary" (string) and "keyPoints" (array of ${spec.minKeyPoints} to ${spec.maxKeyPoints} strings). Do not include markdown fences or any text outside the JSON object.`;
+            const retryRaw = await requestDocumentSummaryRaw(strictPrompt, false, signal, false);
+            return parseValidatedDocumentSummary(retryRaw);
         } catch (retryError: any) {
             if (isProcessingAbort(retryError, signal)) {
                 throw retryError;
             }
-            console.error('AI text summary retry failed:', retryError);
-            return {
-                summary: GENERIC_TEXT_ERROR,
-                keyPoints: []
-            };
+            console.error('AI text summary strict JSON retry failed:', retryError);
+            throw new SummaryGenerationError(GENERIC_TEXT_ERROR);
         }
     }
 }
