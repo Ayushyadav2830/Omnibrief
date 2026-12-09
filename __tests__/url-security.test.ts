@@ -2,7 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import dns from 'dns/promises';
-import { assertPublicHttpUrl, MAX_URL_LENGTH } from '../lib/url-security';
+import {
+    assertPublicHttpUrl,
+    resolvePinnedPublicHttpUrl,
+    createPinnedFetchDispatcher,
+    MAX_URL_LENGTH,
+} from '../lib/url-security';
 
 vi.mock('dns/promises', () => ({
     default: {
@@ -72,5 +77,16 @@ describe('URL Security & Command Injection Prevention', () => {
         expect(Array.isArray(args)).toBe(true);
         expect(args?.[0]).toBe(safeUrl);
         expect((opts as { shell?: boolean })?.shell).toBeUndefined();
+    });
+
+    it('resolvePinnedPublicHttpUrl returns pinned public IP and createPinnedFetchDispatcher builds an Agent', async () => {
+        vi.mocked(dns.lookup).mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as any);
+        const resolved = await resolvePinnedPublicHttpUrl('https://example.com/');
+        expect(resolved.address).toBe('93.184.216.34');
+        expect(resolved.family).toBe(4);
+
+        const dispatcher = createPinnedFetchDispatcher(resolved.address, resolved.family);
+        expect(dispatcher).toBeDefined();
+        await dispatcher.close();
     });
 });
