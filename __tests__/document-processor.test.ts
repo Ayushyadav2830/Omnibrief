@@ -291,5 +291,27 @@ describe('Document Extraction & Routing (lib/document-processor.ts)', () => {
         expect(result.summary).toBe('Vision summary result');
         visionSpy.mockRestore();
     });
+
+    it('routes a PDF with parameterized MIME and no file extension to vision', async () => {
+        const emptyPdfPath = path.join(tmpDir, 'scanned_without_extension');
+        await fs.writeFile(emptyPdfPath, buildMinimalPdf('Hi'));
+
+        const visionSpy = vi
+            .spyOn(aiModule, 'generatePDFVisionSummary')
+            .mockResolvedValueOnce({
+                summary: 'Vision summary without extension',
+                keyPoints: ['Point 1'],
+            });
+
+        const result = await processFileWithAI(
+            emptyPdfPath,
+            'application/pdf; charset=binary',
+            512,
+            tmpDir
+        );
+        expect(visionSpy).toHaveBeenCalledTimes(1);
+        expect(result.summary).toBe('Vision summary without extension');
+        visionSpy.mockRestore();
+    });
 });
 

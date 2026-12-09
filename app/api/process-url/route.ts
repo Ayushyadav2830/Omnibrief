@@ -13,6 +13,7 @@ import { fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse 
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
+import { DocumentExtractionError } from '@/lib/document-processor';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import {
     assertPublicHttpUrl,
@@ -342,6 +343,13 @@ export async function POST(request: NextRequest) {
             return NextResponse.json(
                 { success: false, error: 'The linked file is too large to process.' },
                 { status: 413 }
+            );
+        }
+        if (error instanceof DocumentExtractionError) {
+            const status = error.category === 'scanned-too-large' ? 413 : 400;
+            return NextResponse.json(
+                { success: false, error: error.message },
+                { status }
             );
         }
         return NextResponse.json(

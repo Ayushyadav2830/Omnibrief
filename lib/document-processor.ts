@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import { convert } from 'html-to-text';
-import { OfficeParser, OfficeErrorType } from 'officeparser';
+import { OfficeParser, OfficeErrorType, type SupportedFileType } from 'officeparser';
 import { isProcessingAbort, ProcessingTimeoutError } from './processing-budget';
 
 export type DocumentExtractionCategory =
@@ -60,8 +60,9 @@ function classifyOfficeParserError(error: unknown, signal?: AbortSignal): Docume
         throw new ProcessingTimeoutError();
     }
 
-    const code = (error as { code?: string; type?: string } | null)?.code ||
-        (error as { type?: string } | null)?.type;
+    const officeIssue = (error as { officeIssue?: { code?: string } } | null)?.officeIssue;
+    const directError = error as { code?: string; type?: string } | null;
+    const code = officeIssue?.code || directError?.code || directError?.type;
 
     if (
         code === OfficeErrorType.PASSWORD_REQUIRED ||
@@ -121,7 +122,7 @@ export async function extractTextFromHTML(filePath: string): Promise<string> {
 
 export async function extractWithOfficeParser(
     filePath: string,
-    format: string,
+    format: SupportedFileType,
     signal?: AbortSignal
 ): Promise<DocumentExtractionResult> {
     if (isProcessingAbort(undefined, signal)) {
@@ -133,14 +134,18 @@ export async function extractWithOfficeParser(
             extractAttachments: false,
             ocr: false,
             includeRawContent: false,
-            ...(signal ? { signal } : {}),
+            fileType: format,
+            ...(signal ? { abortSignal: signal } : {}),
         });
 
         if (isProcessingAbort(undefined, signal)) {
             throw new ProcessingTimeoutError();
         }
 
-        const textResult = await ast.to('text');
+        const textResult = await ast.to('text', {
+            textConfig: { preserveLayout: false },
+            ...(signal ? { abortSignal: signal } : {}),
+        });
         const text = typeof textResult?.value === 'string' ? textResult.value : '';
         const meta = ast.metadata as { pages?: number; title?: string; author?: string } | undefined;
 
@@ -173,7 +178,7 @@ export async function extractDocument(
     const ext = filePath.split('.').pop()?.toLowerCase() || '';
 
     if (OFFICE_EXTENSIONS.has(ext) || type === 'application/pdf') {
-        const format = ext || 'pdf';
+        const format = (OFFICE_EXTENSIONS.has(ext) ? ext : 'pdf') as SupportedFileType;
         return extractWithOfficeParser(filePath, format, signal);
     }
 

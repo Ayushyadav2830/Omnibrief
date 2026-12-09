@@ -109,22 +109,23 @@ export async function processFileWithAI(
         }
 
         const ext = filePath.split('.').pop()?.toLowerCase() || '';
+        const normalizedMimeType = mimeType.split(';')[0].trim().toLowerCase();
 
-        if (mimeType.startsWith('image/')) {
+        if (normalizedMimeType.startsWith('image/')) {
             fileType = 'image';
             const buffer = await import('fs/promises').then(fs => fs.readFile(filePath));
             if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
             const base64Image = buffer.toString('base64');
-            summaryData = await generateImageSummary(base64Image, mimeType, signal);
-        } else if (mimeType.startsWith('audio/') || mimeType.startsWith('video/')) {
-            fileType = mimeType.startsWith('audio/') ? 'audio' : 'video';
+            summaryData = await generateImageSummary(base64Image, normalizedMimeType, signal);
+        } else if (normalizedMimeType.startsWith('audio/') || normalizedMimeType.startsWith('video/')) {
+            fileType = normalizedMimeType.startsWith('audio/') ? 'audio' : 'video';
 
             // Check size and compress if needed
             let processingPath = filePath;
-            let processingMimeType = mimeType;
+            let processingMimeType = normalizedMimeType;
 
             // Always compress/convert videos, or if audio is too large
-            if (mimeType.startsWith('video/') || fileSize > MAX_GROQ_SIZE) {
+            if (normalizedMimeType.startsWith('video/') || fileSize > MAX_GROQ_SIZE) {
                 console.log(`Media file requires optimization (${fileSize} bytes). Processing...`);
                 compressedFilePath = join(uploadsDir, `${fileId}_compressed.mp3`);
 
@@ -151,23 +152,23 @@ export async function processFileWithAI(
             summaryData = await generateMediaSummary(processingPath, processingMimeType, signal);
         } else if (
             isDocumentExtension(ext) ||
-            mimeType.startsWith('text/') ||
-            mimeType === 'application/pdf' ||
-            mimeType.includes('officedocument') ||
-            mimeType.includes('oasis.opendocument') ||
-            mimeType.includes('epub') ||
-            mimeType.includes('rtf') ||
-            mimeType.includes('json') ||
-            mimeType.includes('xml')
+            normalizedMimeType.startsWith('text/') ||
+            normalizedMimeType === 'application/pdf' ||
+            normalizedMimeType.includes('officedocument') ||
+            normalizedMimeType.includes('oasis.opendocument') ||
+            normalizedMimeType.includes('epub') ||
+            normalizedMimeType.includes('rtf') ||
+            normalizedMimeType.includes('json') ||
+            normalizedMimeType.includes('xml')
         ) {
             fileType = 'document';
-            const extraction = await extractDocument(filePath, mimeType, signal);
+            const extraction = await extractDocument(filePath, normalizedMimeType, signal);
             const content = extraction.text;
 
             if (isProcessingAbort(undefined, signal)) throw new ProcessingTimeoutError();
 
             if (!content || content.trim().length < 30) {
-                if (ext === 'pdf' || mimeType === 'application/pdf') {
+                if (ext === 'pdf' || normalizedMimeType === 'application/pdf') {
                     console.log('[Processing] Scanned PDF / weak text signal detected. Routing to Multimodal PDF Vision AI...');
                     const { generatePDFVisionSummary } = await import('./ai');
                     summaryData = await generatePDFVisionSummary(filePath, signal);

@@ -44,7 +44,7 @@ Follow these simple steps to get OmniBrief running locally.
 
 ### 1️⃣ Prerequisites
 Ensure you have the following installed:
-- **[Node.js](https://nodejs.org/)** (v18 or higher)
+- **[Node.js](https://nodejs.org/)** (v26.x; required by the document extraction runtime)
 - **yt-dlp** (Essential for YouTube processing)
    ```bash
    pip install -U yt-dlp
