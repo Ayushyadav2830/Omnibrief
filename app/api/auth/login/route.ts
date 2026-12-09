@@ -7,7 +7,6 @@ import {
     consumeRateLimit,
     refundRateLimit,
     getClientIp,
-    createRateLimitResponse,
 } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
@@ -15,6 +14,20 @@ export const runtime = 'nodejs';
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_IP_FAILURES = 20;
 const MAX_EMAIL_FAILURES = 5;
+
+function loginRateLimitResponse(reset: number) {
+    const retryAfter = Math.max(1, reset - Math.floor(Date.now() / 1000));
+    return withPrivateNoStore(NextResponse.json(
+        {
+            success: false,
+            error: 'Too many failed login attempts. Please try again later.',
+        },
+        {
+            status: 429,
+            headers: { 'Retry-After': String(retryAfter) },
+        }
+    ));
+}
 
 const loginSchema = z.object({
     email: z.string().trim().max(254, 'Email is too long').email('Invalid email address'),
@@ -47,7 +60,8 @@ export async function POST(request: NextRequest) {
             windowMs: LOGIN_WINDOW_MS,
         });
         if (!emailLimit.success) {
-            return withPrivateNoStore(createRateLimitResponse(emailLimit.reset));
+            await refundRateLimit(emailKey);
+            return loginRateLimitResponse(emailLimit.reset);
         }
 
         const ipLimit = await consumeRateLimit(ipKey, {
@@ -56,7 +70,8 @@ export async function POST(request: NextRequest) {
         });
         if (!ipLimit.success) {
             await refundRateLimit(emailKey);
-            return withPrivateNoStore(createRateLimitResponse(ipLimit.reset));
+            await refundRateLimit(ipKey);
+            return loginRateLimitResponse(ipLimit.reset);
         }
 
         // Find user
