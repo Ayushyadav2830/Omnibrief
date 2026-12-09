@@ -24,6 +24,7 @@ import {
 import {
     extractYouTubeVideoId,
     fetchYouTubeTranscriptText,
+    type YouTubeTranscriptFailureReason,
 } from '@/lib/youtube-transcript';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
 import {
@@ -148,6 +149,7 @@ export async function POST(request: NextRequest) {
         if (isYouTube) {
             console.log(`[URL] Processing YouTube host: ${host}`);
             const videoId = extractYouTubeVideoId(safeUrl);
+            let transcriptFailure: YouTubeTranscriptFailureReason = 'unavailable';
 
             if (videoId) {
                 const transcript = await fetchYouTubeTranscriptText(videoId, budget.signal);
@@ -155,8 +157,10 @@ export async function POST(request: NextRequest) {
                     throw new ProcessingTimeoutError();
                 }
 
-                if (transcript) {
-                    console.log(`[URL] YouTube transcript fetched (${transcript.segmentCount} segments); skipping audio download`);
+                if (transcript.ok) {
+                    console.log(
+                        `[URL] YouTube transcript fetched via ${transcript.source} (${transcript.segmentCount} segments); skipping audio download`
+                    );
                     const summaryData = await generateSummary(transcript.text, 'transcript', budget.signal);
                     if (isProcessingAbort(undefined, budget.signal)) {
                         throw new ProcessingTimeoutError();
@@ -180,6 +184,8 @@ export async function POST(request: NextRequest) {
                     await saveSummary(dbEntry);
                     return NextResponse.json({ success: true, summary: dbEntry });
                 }
+
+                transcriptFailure = transcript.reason;
             }
 
             const outputBase = path.join(uploadsDir, fileId);
@@ -248,10 +254,31 @@ export async function POST(request: NextRequest) {
                 } catch (ytdlError: any) {
                     console.error('[URL] ytdl-core fallback failed:', ytdlError);
                     const msg = ytdlError?.message || '';
-                    if (msg.includes('Sign in to confirm you’re not a bot') || msg.includes('bot')) {
-                        throw new YouTubeFallbackError('This YouTube video has no captions and requires verification to download audio. Please upload the audio or video file directly.');
+                    const isBotCheck = msg.includes('Sign in to confirm you’re not a bot') || msg.includes('bot');
+
+                    if (transcriptFailure === 'blocked') {
+                        throw new YouTubeFallbackError(
+                            'YouTube is blocking transcript and audio access from our servers for this video. Please upload the audio or video file directly.'
+                        );
                     }
-                    throw new YouTubeFallbackError("This YouTube video has no captions and its audio couldn't be downloaded right now. Please upload the audio or video file directly.");
+                    if (transcriptFailure === 'unavailable') {
+                        throw new YouTubeFallbackError(
+                            'This YouTube video is unavailable, private, or age-restricted. Please upload the audio or video file directly.'
+                        );
+                    }
+                    if (transcriptFailure === 'timeout') {
+                        throw new YouTubeFallbackError(
+                            "YouTube didn't respond in time. Please try again or upload the audio or video file directly."
+                        );
+                    }
+                    if (isBotCheck) {
+                        throw new YouTubeFallbackError(
+                            'This YouTube video has no captions and requires verification to download audio. Please upload the audio or video file directly.'
+                        );
+                    }
+                    throw new YouTubeFallbackError(
+                        "This YouTube video has no captions and its audio couldn't be downloaded right now. Please upload the audio or video file directly."
+                    );
                 }
             }
 
