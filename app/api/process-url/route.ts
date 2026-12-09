@@ -9,11 +9,17 @@ import { pipeline } from 'stream/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import ytdl from '@distube/ytdl-core';
+import { fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse } from 'undici';
 import { getAuthUser } from '@/lib/auth';
 import { saveSummary } from '@/lib/database';
 import { processFileWithAI } from '@/lib/file-processing';
 import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate-limit';
-import { assertPublicHttpUrl, MAX_URL_LENGTH } from '@/lib/url-security';
+import {
+    assertPublicHttpUrl,
+    resolvePinnedPublicHttpUrl,
+    createPinnedFetchDispatcher,
+    MAX_URL_LENGTH,
+} from '@/lib/url-security';
 import {
     createProcessingBudget,
     isProcessingAbort,
@@ -34,20 +40,30 @@ const GENERIC_URL_ERROR = "We couldn't read that link. Try a direct article or v
 async function fetchWithValidatedRedirects(
     initialUrl: string,
     budgetSignal?: AbortSignal
-): Promise<{ response: Response; finalUrl: string }> {
+): Promise<{ response: UndiciResponse; finalUrl: string; dispatcher: Dispatcher }> {
     let currentUrl = initialUrl;
 
     for (let i = 0; i <= MAX_REDIRECTS; i++) {
-        await assertPublicHttpUrl(currentUrl);
+        const { address, family } = await resolvePinnedPublicHttpUrl(currentUrl);
+        const dispatcher = createPinnedFetchDispatcher(address, family);
         const signal = combineAbortSignals(AbortSignal.timeout(FETCH_TIMEOUT_MS), budgetSignal);
-        const response = await fetch(currentUrl, {
-            redirect: 'manual',
-            signal,
-        });
+
+        let response: UndiciResponse;
+        try {
+            response = await undiciFetch(currentUrl, {
+                redirect: 'manual',
+                signal,
+                dispatcher,
+            });
+        } catch (err) {
+            await dispatcher.close().catch(() => {});
+            throw err;
+        }
 
         if (response.status >= 300 && response.status < 400) {
             const location = response.headers.get('location');
             await response.body?.cancel().catch(() => {});
+            await dispatcher.close().catch(() => {});
             if (!location) {
                 throw new Error(`Redirect (${response.status}) missing Location header`);
             }
@@ -58,7 +74,7 @@ async function fetchWithValidatedRedirects(
             continue;
         }
 
-        return { response, finalUrl: currentUrl };
+        return { response, finalUrl: currentUrl, dispatcher };
     }
 
     throw new Error('Too many redirects');
@@ -188,67 +204,71 @@ export async function POST(request: NextRequest) {
         } else {
             console.log(`[URL] Processing Generic host: ${parsedUrl.hostname}`);
 
-            const { response, finalUrl } = await fetchWithValidatedRedirects(safeUrl, budget.signal);
-            if (!response.ok) {
-                throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
-            }
-
-            const contentLengthHeader = response.headers.get('content-length');
-            if (contentLengthHeader) {
-                const contentLength = Number(contentLengthHeader);
-                if (!Number.isNaN(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
-                    await response.body?.cancel().catch(() => {});
-                    throw new Error(`Content-Length exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
-                }
-            }
-
-            const contentType = response.headers.get('content-type');
-            if (contentType) mimeType = contentType;
-
-            const rawExt = path.extname(new URL(finalUrl).pathname).slice(0, 10);
-            const ext = /^[.a-zA-Z0-9_-]+$/.test(rawExt) ? rawExt : '';
-            tempFilePath = path.join(uploadsDir, `${randomUUID()}${ext}`);
-            if (!tempFilePath.startsWith(uploadsDir + path.sep)) {
-                throw new Error('Bad path');
-            }
-
-            const urlBase = path.basename(new URL(finalUrl).pathname);
-            originalName = urlBase || `download_${fileId}${ext || '.html'}`;
-
-            if (!response.body) throw new Error('Empty response body');
-
-            const reader = response.body.getReader();
-            const fileStream = createWriteStream(tempFilePath);
-            let totalBytes = 0;
-
+            const { response, finalUrl, dispatcher } = await fetchWithValidatedRedirects(safeUrl, budget.signal);
             try {
-                while (true) {
-                    if (budget.signal.aborted) {
-                        await reader.cancel().catch(() => {});
-                        throw new ProcessingTimeoutError();
-                    }
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (value) {
-                        totalBytes += value.byteLength;
-                        if (totalBytes > MAX_DOWNLOAD_BYTES) {
-                            await reader.cancel().catch(() => {});
-                            throw new Error('Downloaded file exceeded 25MB limit');
-                        }
-                        if (!fileStream.write(value)) {
-                            await new Promise<void>((resolve, reject) => {
-                                fileStream.once('drain', resolve);
-                                fileStream.once('error', reject);
-                            });
-                        }
+                if (!response.ok) {
+                    throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
+                }
+
+                const contentLengthHeader = response.headers.get('content-length');
+                if (contentLengthHeader) {
+                    const contentLength = Number(contentLengthHeader);
+                    if (!Number.isNaN(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+                        await response.body?.cancel().catch(() => {});
+                        throw new Error(`Content-Length exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
                     }
                 }
-                await new Promise<void>((resolve, reject) => {
-                    fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
-                });
-            } catch (streamErr) {
-                fileStream.destroy();
-                throw streamErr;
+
+                const contentType = response.headers.get('content-type');
+                if (contentType) mimeType = contentType;
+
+                const rawExt = path.extname(new URL(finalUrl).pathname).slice(0, 10);
+                const ext = /^[.a-zA-Z0-9_-]+$/.test(rawExt) ? rawExt : '';
+                tempFilePath = path.join(uploadsDir, `${randomUUID()}${ext}`);
+                if (!tempFilePath.startsWith(uploadsDir + path.sep)) {
+                    throw new Error('Bad path');
+                }
+
+                const urlBase = path.basename(new URL(finalUrl).pathname);
+                originalName = urlBase || `download_${fileId}${ext || '.html'}`;
+
+                if (!response.body) throw new Error('Empty response body');
+
+                const reader = response.body.getReader();
+                const fileStream = createWriteStream(tempFilePath);
+                let totalBytes = 0;
+
+                try {
+                    while (true) {
+                        if (budget.signal.aborted) {
+                            await reader.cancel().catch(() => {});
+                            throw new ProcessingTimeoutError();
+                        }
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value) {
+                            totalBytes += value.byteLength;
+                            if (totalBytes > MAX_DOWNLOAD_BYTES) {
+                                await reader.cancel().catch(() => {});
+                                throw new Error('Downloaded file exceeded 25MB limit');
+                            }
+                            if (!fileStream.write(value)) {
+                                await new Promise<void>((resolve, reject) => {
+                                    fileStream.once('drain', resolve);
+                                    fileStream.once('error', reject);
+                                });
+                            }
+                        }
+                    }
+                    await new Promise<void>((resolve, reject) => {
+                        fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+                    });
+                } catch (streamErr) {
+                    fileStream.destroy();
+                    throw streamErr;
+                }
+            } finally {
+                await dispatcher.close().catch(() => {});
             }
         }
 

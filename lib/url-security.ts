@@ -1,5 +1,6 @@
 import dns from 'dns/promises';
 import net from 'net';
+import { Agent } from 'undici';
 
 export const MAX_URL_LENGTH = 2048;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
@@ -45,7 +46,11 @@ export function validateUrlLengthAndChars(raw: string): void {
     }
 }
 
-export async function assertPublicHttpUrl(raw: string): Promise<URL> {
+export async function resolvePinnedPublicHttpUrl(raw: string): Promise<{
+    url: URL;
+    address: string;
+    family: 4 | 6;
+}> {
     validateUrlLengthAndChars(raw);
 
     let parsed: URL;
@@ -81,11 +86,12 @@ export async function assertPublicHttpUrl(raw: string): Promise<URL> {
         ? hostname.slice(1, -1)
         : hostname;
 
-    if (net.isIP(bareHost)) {
+    const literalFamily = net.isIP(bareHost);
+    if (literalFamily === 4 || literalFamily === 6) {
         if (isBlockedIp(bareHost)) {
             throw new Error(`Blocked IP literal: ${bareHost}`);
         }
-        return parsed;
+        return { url: parsed, address: bareHost, family: literalFamily };
     }
 
     const records = await dns.lookup(bareHost, { all: true });
@@ -98,5 +104,26 @@ export async function assertPublicHttpUrl(raw: string): Promise<URL> {
         }
     }
 
-    return parsed;
+    const chosen = records[0];
+    const family = chosen.family === 6 ? 6 : 4;
+    return { url: parsed, address: chosen.address, family };
+}
+
+export async function assertPublicHttpUrl(raw: string): Promise<URL> {
+    const { url } = await resolvePinnedPublicHttpUrl(raw);
+    return url;
+}
+
+export function createPinnedFetchDispatcher(address: string, family: 4 | 6): Agent {
+    return new Agent({
+        connect: {
+            lookup: (_hostname, opts, cb) => {
+                if (typeof opts === 'object' && opts !== null && opts.all) {
+                    cb(null, [{ address, family }]);
+                } else {
+                    cb(null, address, family);
+                }
+            },
+        },
+    });
 }
